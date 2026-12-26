@@ -1,5 +1,5 @@
+PySide6
 numpy
-colorama
+sounddevice
 pillow
 qrcode
-matplotlib

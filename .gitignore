@@ -1,0 +1,5 @@
+config.json
+tapes.json
+output/
+restored/
+*.wav

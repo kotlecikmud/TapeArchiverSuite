@@ -1,75 +1,96 @@
-# tape_enco/deco Repository
+# Tape Archiver
 
-This repository contains three scripts developed by Filip Pawlowski in 2023. These scripts are used for encoding and decoding data using different techniques.
+Store any file on audio tape as KCS-style audio and get it back bit-for-bit.
+PySide6 rewrite of Filip Pawłowski's tape_data_encoder-decoder; KCS framing follows David Beazley's py-kcs.
 
-## base64encoder.py
+    pip install -r requirements.txt
+    python main.py
+    python tests/test_roundtrip.py      # codec tests with simulated tape damage
 
-This script provides functions for encoding and decoding binary data using Base64. It reads binary data from a file, encodes it to Base64, and saves the encoded data to a file. It also supports decoding Base64 data back to binary and reconstructing the original file.
+(On Linux, live audio also needs the PortAudio library.)
 
-The `base64encoder.py` script can be used in various scenarios where data needs to be encoded or decoded using Base64. It is especially useful when working with file formats that require Base64 encoding, such as JSON or XML.
+## Modes
 
-To encode a file, you can run the following command:
+| Mode | Left | Right | Use |
+|---|---|---|---|
+| Mono | data | - | classic KCS |
+| Stereo | even chunks | odd chunks | about half the tape time |
+| Data + clock | data | clock at the space tone | unstable or very wrong tape speed |
 
-```bash
-python base64encoder.py encode input_file output_file
-```
+With 2 or 3 passes in stereo, a repeated chunk moves to the other channel.
 
-Where `input_file` is the path to the file you want to encode, and `output_file` is the desired path to save the encoded data.
+## Map each tape first
+On **Tape maps**, enter the label, side, counter type and the start counter, then:
+1. Press *Record to tape*. The test signal has no fixed length: press *Stop* when the tape ends.
+   The current sector ID and signal time are shown. Reading back gives the side's raw capacity.
+2. Rewind to the start counter and press *Read back live*. The map is drawn as the signal is read,
+   and the length of the side is taken from the last block heard.
+3. Around the middle (while recording or reading back) press *Mark counter* and type the counter.
+   Up to four markers. Reading ends by itself after 60 s without a block, or on *Stop*.
+4. Enter the end counter.
 
-To decode a file, you can use the following command:
+A reel counter is not linear: it turns more slowly as the take-up reel fills. The readings are used to
+fit that curve. A marker with only a time or only a counter is a bookmark; *Edit markers* changes them later.
+*Counter type* switches a saved map between reel and linear without reading the tape again.
 
-```bash
-python base64encoder.py decode input_file output_file
-```
+Missing or weak blocks become damaged areas. On **Write to tape**, choose the map and the start counter
+(*Next free* fills it in). Before every chunk the writer checks that it fits before the next damaged area;
+if not, it sends carrier tone until the area (plus the safety margin) has passed. The deck keeps running.
+Maps and used space are kept in `tapes.json`.
 
-Where `input_file` is the path to the Base64-encoded file, and `output_file` is the desired path to save the decoded data.
+Map and write on the same deck. Counter readings are coarse, so keep a margin of a few seconds, and
+reset or note the counter at the same physical spot every time. One mapped recording is one WAV on one side.
 
-## kcs_enco-deco.py
+## Archive index
+Each tape is one entry with its sides inside (give both sides the same label). Each side lists its files, damaged areas and free space in tape order. The first file of a recording
+has the start counter you typed; later files in the same recording are estimated from their position
+(marked ≈). Double-click a counter to replace it with what your deck really shows.
+Files appear on a tape after you answer *Yes* to "Was it recorded?" at the end of *Play to tape*.
 
-Based on "py-kcs" by David Beazley, this script encodes and decodes text using audio signals. It generates square wave patterns to represent 1s and 0s, and encodes the text by modulating the frequency of the waves. It can encode text into a WAV file and decode text from a WAV file.
+## Recording and restoring
+1. **Write to tape**: add files, generate the WAV, press *Play to tape*. Turn off noise reduction (Dolby) and any enhancements on the computer.
+2. **Verify**: rewind and press *Listen live* under **Read from tape**. Mode and speed are detected from
+   the signal (turn detection off for old-script recordings or custom frequencies).
+3. A file is saved only when every chunk has arrived and its SHA-256 matches. If chunks are missing,
+   rewind and play that part again without pressing *New session*; the good chunks are kept.
 
-The `kcs_enco-deco.py` script is particularly useful for scenarios where text data needs to be transmitted or stored using audio signals. It can be used for applications such as audio-based communication or data embedding.
+Level: auto gain is applied in software. It cannot repair input that clips at the sound card.
+When recording, start around 0 VU: a hot level flattens the edge spikes first.
 
-To encode text into an audio file, you can run the following command:
+## Folders
+*Add folder…* archives the whole tree, including empty folders, and restores it under *Restore into*.
+Symbolic links are skipped; permissions are not stored. Each file is checked and restored on its own,
+so one damaged file does not spoil the rest. Every file costs two header packets, so zip folders
+with very many tiny files first.
 
-```bash
-python kcs_enco-deco.py encode input_text output_audio.wav
-```
+## Error correction
+Reed-Solomon parity chunks are added across the file. *Dead zone to survive* sets how long a silent or
+quiet gap can be rebuilt, and *Error correction %* sets how much damage in total (per group of up to
+32 chunks). Several gaps need enough parity to cover all of them. Rebuilt chunks show blue.
 
-Where `input_text` is the text you want to encode, and `output_audio.wav` is the desired name of the output audio file.
+## Long recordings and settings
+*Max minutes per WAV* splits the output into `name_part1of3.wav`, ... Record them in order and decode
+them in one session: don't press *New session* or close the program between parts.
+All settings are kept in `config.json` next to `main.py`.
 
-To decode text from an audio file, you can use the following command:
+## Progress
+While playing, the write tab shows the part, file and chunk being written and the time left. This comes from
+`*.wav.timeline.json`, saved beside each WAV; keep the two together. While decoding, the time left is estimated
+from the size and chunk count in the file header, so it is approximate.
 
-Where `input_text` is the text you want to encode, and `output_audio.wav` is the desired name of the output audio file.
+## Format
+8N2 bytes (LSB first) carrying packets:
+`A5 5A | version | type | file id (4) | index (2) | total (2) | length (2) | header CRC16 | payload | CRC32`.
+Type 3 packets carry parity. A file header packet (name, size, date, SHA-256, compression) is sent at the start, every 32 chunks and at the end.
+Compression `auto` picks the smallest of store, zlib, bz2 and lzma.
 
-```bash
-python kcs_enco-deco.py decode input_audio.wav output_text.txt
-```
+## Old recordings
+Choose *Custom frequency* and enter the old `ZERO_FREQ` (default 1400). These have no checksums.
+Old image `.bin` files still open under **Tools**.
 
-Where `input_audio.wav` is the path to the audio file containing the encoded text, and `output_text.txt` is the desired path to save the decoded text.
+## Layout
+`tapearch/` holds the codec (`modulator`, `demodulator`, `container`, `profiles`), `catalog`, `tools` and `gui/`.
+The archive index is `~/.tape_archiver/catalog.json`.
 
-## img2txt.py
-
-This script is used for encoding and decoding images into text format. It quantizes the colors in the image and represents them with corresponding characters. It can encode an image into a text file and decode the text file back into an image.
-
-The `img2txt.py` script is helpful when there is a need to convert images into a textual representation or vice versa. It can be used for tasks such as embedding images in text-based documents or storing images as text data.
-
-To encode an image into a text file, you can run the following command:
-
-```bash
-python img2txt.py encode input_image.png output_text.txt
-```
-
-Where `input_image.png` is the path to the image file you want to encode, and `output_text.txt` is the desired path to save the encoded text.
-
-To decode the text file back into an image, you can use the following command:
-
-```bash
-python img2txt.py decode input_text.txt output_image.png
-```
-
-Where `input_text.txt` is the path to the text file containing the encoded image, and `output_image.png` is the desired path to save the decoded image.
-
-Each script has its own functionality and can be used independently. They provide command-line interfaces for user interaction and offer various options for encoding and decoding data.
-
-For any inquiries, you can contact the author, Filip Pawlowski, via email at filippawlowski2012@gmail.com.
+## License
+MIT, Copyright (c) 2025 Filip Pawłowski (kotlecikmud). See LICENSE.

@@ -90,7 +90,7 @@ Each recording is its own WAV (`name_part1of3.wav`, ...) with its own leader and
 If the free space is not enough, you are told how many bytes and chunks do not fit and how many more minutes
 of healthy tape are needed; no WAV is generated.
 
-To restore, play all parts into one session (don't press *New session* or close the program in between).
+To restore, play all parts in any order (don't press *Clean* or close the program in between).
 Error correction rebuilds damaged chunks, not a whole missing part.
 
 ## Stopping the deck
@@ -119,10 +119,10 @@ the end counter, with the estimate filled in. *OK* saves the number as a real re
 
 ## Recording and restoring
 1. **Write to tape**: add files, generate the WAV, press *Play to tape*. Turn off noise reduction (Dolby) and any enhancements on the computer.
-2. **Verify**: rewind and press *Listen live* under **Read from tape**. Mode and speed are detected from
+2. **Verify**: rewind and play it: **Read from tape** is always listening. Mode and speed are detected from
    the signal (turn detection off for old-script recordings or a custom baud rate).
 3. A file is saved only when every chunk has arrived and its SHA-256 matches. If chunks are missing,
-   rewind and play that part again without pressing *New session*; the good chunks are kept.
+   rewind and play that part again without pressing *Clean*; the good chunks are kept.
 
 Level: auto gain is applied in software. It cannot repair input that clips at the sound card.
 When recording, start around 0 VU: a hot level flattens the edge spikes first.
@@ -167,8 +167,12 @@ ignore the list.
 
 ## Long recordings and settings
 *Max minutes per WAV* splits the output into `name_part1of3.wav`, ... Record them in order and decode
-them in one session: don't press *New session* or close the program between parts.
+them in any order: don't press *Clean* or close the program between parts.
 All settings are kept in `config.json` next to `main.py`.
+
+## Waveform
+By default the edge spike follows the speed (usual shape up to 1200 baud, fading to a square wave at 2400 and
+above). Untick *Tune edge spike to the speed automatically* to set it by hand.
 
 ## Progress
 While playing, the write tab shows the part, file and chunk being written and the time left. This comes from

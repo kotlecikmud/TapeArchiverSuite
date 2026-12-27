@@ -114,7 +114,7 @@ class ReadWorker(QThread):
         reader = self.map = MapReader(rate)
         n = 0
         with sd.InputStream(samplerate=rate, device=self.device, dtype="float32",
-                            channels=min(2, info["max_input_channels"]), blocksize=2048,
+                            channels=min(2, info["max_input_channels"]), blocksize=4096, latency="high",
                             callback=callback):
             while not self.stopping and not reader.finished:
                 try:
@@ -191,6 +191,7 @@ class MapTab(QWidget):
         super().__init__()
         self.library, self.player = library, Player()
         self.signal_worker = self.reader = None
+        self.prepare_audio = lambda: None       # set by the main window
         self.taken = []                 # markers noted while the tape was running
         self.times, self.elapsed = [], 0.0
 
@@ -352,6 +353,7 @@ class MapTab(QWidget):
         try:
             self.times = self.marker_times()
             shape = WaveShape()
+            self.prepare_audio()
             self.player.play_blocks(signal_blocks(shape),
                                     shape.rate, self.output.currentData())
             self.taken, self.elapsed = [], 0.0
@@ -435,8 +437,12 @@ class MapTab(QWidget):
                             f"Raw capacity of this side: {side_capacity(duration, bad)}.")
         while dialog.exec() == QDialog.Accepted:
             try:
-                if self.finish_map(start, float(dialog.end.text().replace(",", ".")),
-                                   dialog.markers(), duration, bad) is False:
+                try:
+                    end = float(dialog.end.text().strip().replace(",", "."))
+                except ValueError:
+                    raise ValueError("Enter the end counter as a number: the reading on the "
+                                     "deck where the signal stopped.") from None
+                if self.finish_map(start, end, dialog.markers(), duration, bad) is False:
                     continue
                 return
             except ValueError as e:

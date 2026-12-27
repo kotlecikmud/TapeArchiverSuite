@@ -9,6 +9,7 @@ from ..catalog import Catalog
 from ..index import forget
 from .archive_tab import ArchiveTab
 from .decode_tab import DecodeTab
+from ..player import restart_audio
 from .encode_tab import EncodeTab
 from .map_tab import MapTab
 from ..tapemap import TapeLibrary
@@ -49,9 +50,9 @@ def _set(w, value):
 
 SAVED = {
     "encode": "mode profile baud compression solid chunk passes parity parity_place shuffle listing max_minutes rate "
-              "level spike decay leader tape side counter out countdown device margin unmapped "
+              "level auto_wave spike decay leader tape side counter out countdown device margin unmapped "
               "tape_map guard auto_plan follow",
-    "decode": "device auto mode profile baud out capture countdown follow analyzer",
+    "decode": "device auto mode profile baud out capture follow analyzer",
     "maps": "label side start counter_type minutes out input output follow",
 }
 
@@ -67,6 +68,8 @@ class MainWindow(QMainWindow):
         self.maps = MapTab(self.library)
         self.maps.changed.connect(self.encode.refresh_tapes)
         self.encode.used.connect(self.maps.refresh)
+        self.encode.prepare_audio = self.maps.prepare_audio = self.reset_audio
+        self.decode.writing = self.writing
         self.archive = ArchiveTab(self.catalog, self.library)
         self.maps.changed.connect(self.archive.refresh)
         self.encode.used.connect(self.archive.refresh)
@@ -132,6 +135,17 @@ class MainWindow(QMainWindow):
     def mark_verified(self, sha, name):
         self.catalog.verified(sha, name)
         self.archive.refresh()
+
+    def writing(self):
+        return bool(self.encode.player.stream or self.maps.player.stream)
+
+    def reset_audio(self):
+        """Before playing: stop listening, and reload audio if nothing else is using it
+        (it can stay silent after a tape was read back)."""
+        self.decode.pause()
+        reader = self.maps.reader
+        if not (self.writing() or reader and reader.isRunning()):
+            restart_audio()
 
     def closeEvent(self, event):
         self.save_settings()

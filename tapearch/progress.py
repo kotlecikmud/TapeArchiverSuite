@@ -60,7 +60,9 @@ class Playback:
             + sum(max(e[1] for e in ev) for ev in after if ev),
             writing=[(e[2], e[4], e[5]) for e in active],
             written={e[5] for e in before + mine
-                     if e[4] == T_DATA and (e in before or e[1] <= t)})
+                     if e[4] == T_DATA and (e in before or e[1] <= t)},
+            written_parity={e[5] for e in before + mine
+                            if e[4] == T_PARITY and (e in before or e[1] <= t)})
         return state
 
 

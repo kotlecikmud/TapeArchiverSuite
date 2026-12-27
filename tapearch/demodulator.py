@@ -332,6 +332,7 @@ class AutoDecoder:
     OPPOSITE = -0.3     # channels correlating below this carry one signal with R inverted
     SETTLE = 0.3    # seconds to wait after the first good packet before deciding
     REARM = 3.0     # seconds of silence that end a recording (longer than tape dead zones)
+    STUCK = 30.0    # seconds of signal without a good packet before detecting again
     LOST = 2.0      # seconds without a good packet after which the test signal may take over
 
     def __init__(self, rate):
@@ -409,8 +410,9 @@ class AutoDecoder:
             quiet = not any(f.signal for f in self.winner.fronts)
             self.silent = self.silent + len(block) if quiet else 0
             # test blocks come several a second: when they stop, something else has begun
+            # STUCK: the tape was changed with no pause; long enough for one slow packet
             if self.silent > self.REARM * self.rate or (
-                    self.on_signal and self.stale > self.REARM * self.rate):
+                    self.stale > (self.REARM if self.on_signal else self.STUCK) * self.rate):
                 found += self._restart()
             return found
         if self.channels >= 2:

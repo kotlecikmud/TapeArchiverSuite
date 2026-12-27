@@ -25,6 +25,14 @@ class WaveShape:
     trailer: float = 2.0
 
 
+def auto_edges(baud):
+    """(spike amount, spike decay) for a speed. Up to 1200 baud the usual 0.35 / 0.25; from
+    there the spike fades out and lasts longer, down to a plain square wave at 2400 baud:
+    with little treble left on tape, the lowered plateau costs more than the edge gains."""
+    fast = min(1.0, max(0.0, (baud - 1200) / 1200))
+    return round(0.35 * (1 - fast), 3), round(0.25 + 0.95 * fast, 3)
+
+
 def _byte_table(profile):
     """Half-cycle lengths (in units) for each byte framed 8N2, LSB first."""
     b = profile.bit_units

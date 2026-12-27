@@ -5,7 +5,7 @@ import wave
 from datetime import datetime
 
 import numpy as np
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QThread, QTimer, Signal
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
                                QGroupBox, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit,
                                QProgressBar, QPushButton, QScrollArea, QSplitter, QVBoxLayout,
@@ -18,7 +18,7 @@ from ..layout import Locator, lanes, unpack
 from ..progress import Eta, clock
 from ..tapemap import PROFILE as SIGNAL_PROFILE, signal_position
 from ..profiles import MODE_NAMES, MONO, STEREO
-from .widgets import (KIND_COLORS, Countdown, FileMap, MapView, PathRow, SignalMonitor,
+from .widgets import (KIND_COLORS, FileMap, MapView, PathRow, SignalMonitor,
                       chosen_profile, baud_box, tones_text, mode_box, profile_box, signal_status)
 
 
@@ -28,6 +28,8 @@ class DecodeWorker(QThread):
     packet = Signal(str, object, object)    # channel, Packet, file snapshot
     message = Signal(str)
     progress_done = Signal()
+    take_started = Signal()             # signal again after a pause
+    PAUSE = 3.0                         # seconds of quiet that end a take
     detected = Signal(str, object)      # channel mode, Profile
     test_block = Signal(object, int, float)     # test signal ID, block number, audio seconds
     listing = Signal(object, object)    # archive set, (count, file rows, content rows)
@@ -43,6 +45,8 @@ class DecodeWorker(QThread):
         self.last_speed = None
         self.last_format = None
         self.spans = []         # [from, to] seconds of audio with signal
+        self.loudest, self.quiet, self.heard = 0.0, 0.0, False      # heard: inside a take
+        self.in_take = 0        # packets of this take
 
     def run(self):
         try:
@@ -66,6 +70,7 @@ class DecodeWorker(QThread):
             if p.ptype == T_MAP:        # test signal, not a file: _listen reports it
                 continue
             self.packets += 1
+            self.in_take += 1
             self.bad += not p.ok
             f = self.asm.add(p)
             if p.ptype == T_LIST:
@@ -75,7 +80,8 @@ class DecodeWorker(QThread):
             snap = (f.file_id, f.total, dict(f.meta or {}), set(f.chunks), set(f.bad),
                     f.saved_to, f.error, set(f.recovered),
                     self.samples / self.dec.rate, self.profile or self.dec.detected[1],
-                    self.mode if self.profile else self.dec.detected[0])
+                    self.mode if self.profile else self.dec.detected[0],
+                    set(f.parity), set(f.parity_bad))
             self.packet.emit(channel, p, snap)
 
     def _listen(self, x):
@@ -92,7 +98,13 @@ class DecodeWorker(QThread):
             self.test_block.emit(heard[-1].file_id, heard[-1].index, self.samples / self.rate)
 
     def _block(self, x, progress=None):
-        self.samples += len(x)
+        if not self.wav:
+            self._follow(x)
+            if not self.heard:      # nothing playing: detection would burn CPU on silence
+                return
+        # a live pause does not move the clock: the map shows what was read, not the waiting
+        if self.wav or self.quiet < self.PAUSE:
+            self.samples += len(x)
         self._handle(self.dec.feed(x))
         self._listen(x)
         if any(f.signal for f in self.dec.fronts):
@@ -111,8 +123,35 @@ class DecodeWorker(QThread):
             st = signal_status(self.dec)
             st["progress"] = progress
             st["audio_time"] = self.samples / self.dec.rate
-            st["spans"] = [tuple(s) for s in self.spans]
+            st["spans"] = [tuple(s) for s in self.spans[-2000:]]
             self.status.emit(st)
+
+    def _follow(self, x):
+        """Split live input into takes, so a half-read packet never runs into the next one."""
+        peak = float(np.max(np.abs(x - x.mean(axis=0)))) if len(x) else 0.0
+        seconds = len(x) / self.rate
+        self.loudest = max(peak, self.loudest * float(np.exp(-seconds / 300)))
+        if peak > max(0.004, 0.08 * self.loudest):
+            if not self.heard:
+                self.heard = True
+                self.take_started.emit()
+            self.quiet = 0.0
+            return
+        self.quiet += seconds
+        if self.heard and self.quiet >= self.PAUSE:
+            self.end_take()
+            self._start(self.rate)
+
+    def end_take(self):
+        """Read out what the decoder still holds."""
+        self.heard = False
+        self._handle(self.dec.finish())
+        raw = self.dec.data[0].raw
+        if not self.in_take and raw:
+            path = extract_legacy(raw, self.asm.out_dir)
+            if path:
+                self.message.emit(f"Old-format recording restored (no checksum): {path}")
+        self.in_take, self.last_format = 0, None
 
     def _finish(self):
         self._handle(self.dec.finish())
@@ -163,30 +202,35 @@ class DecodeWorker(QThread):
 
         self._start(rate)
         rec = None
-        if self.capture:
-            rec = wave.open(self.capture, "wb")
-            rec.setnchannels(channels)
-            rec.setsampwidth(2)
-            rec.setframerate(rate)
         try:
             with sd.InputStream(samplerate=rate, device=self.device, channels=channels,
-                                dtype="float32", blocksize=1024, callback=callback):
+                                dtype="float32", blocksize=4096, latency="high",
+                                callback=callback):
                 self.message.emit(f"Listening at {rate} Hz, {channels} channel(s).")
-                reported = 0
-                while not self.stopping or not q.empty():
+                reported, warned = 0, 0.0
+                while not self.stopping:
                     try:
                         x = q.get(timeout=0.1)
                     except queue.Empty:
                         continue
-                    if rec:
-                        rec.writeframes((np.clip(x, -1, 1) * 32767).astype("<i2").tobytes())
                     self._block(x)
-                    if overflows[0] != reported:
-                        reported = overflows[0]
+                    if self.capture and self.heard:     # one WAV per take, no silence
+                        if not rec:
+                            rec = wave.open(os.path.join(
+                                self.asm.out_dir,
+                                f"capture_{datetime.now():%Y%m%d_%H%M%S_%f}.wav"), "wb")
+                            rec.setnchannels(channels)
+                            rec.setsampwidth(2)
+                            rec.setframerate(rate)
+                        rec.writeframes((np.clip(x, -1, 1) * 32767).astype("<i2").tobytes())
+                    elif rec:
+                        rec.close()
+                        rec = None
+                    if overflows[0] != reported and time.monotonic() - warned > 10:
+                        reported, warned = overflows[0], time.monotonic()
                         self.message.emit(f"WARNING: input overflow ×{reported}")
-                    if self.stopping:
-                        break
-            self._finish()
+            if self.heard:
+                self.end_take()
         finally:
             if rec:
                 rec.close()
@@ -201,6 +245,10 @@ class DecodeTab(QWidget):
         self.library = library
         self.audio_blocks, self.audio_spans, self.audio_time = [], [], 0.0
         self.worker = None
+        self.always = False         # listen whenever nothing else is being decoded
+        self.writing = lambda: False        # set by the main window: True while we play
+        self.paused = False
+        self.failed_at = -1e9
         self.assembler = None
         self.current = None
         self.done_ids = set()
@@ -210,14 +258,14 @@ class DecodeTab(QWidget):
 
         self.device = QComboBox()
         refresh = QPushButton("Refresh")
-        refresh.clicked.connect(self.load_devices)
+        refresh.clicked.connect(lambda: (self.load_devices(), self.restart()))
         dev_row = QHBoxLayout()
         dev_row.addWidget(self.device, 1)
         dev_row.addWidget(refresh)
         self.mode, self.profile = mode_box(), profile_box()
         self.auto = QCheckBox("Detect channel mode and speed automatically")
         self.auto.setChecked(True)
-        self.auto.toggled.connect(lambda: self.set_running(False))
+        self.auto.toggled.connect(lambda: self.enable_format())
         self.found_format = QLabel()
         self.baud = baud_box()
         self.tones = QLabel()
@@ -225,9 +273,9 @@ class DecodeTab(QWidget):
             signal.connect(lambda _: self.tones.setText(
                 tones_text(chosen_profile(self.profile, self.baud.value()))))
         self.baud.valueChanged.emit(self.baud.value())
-        self.profile.currentIndexChanged.connect(lambda _: self.set_running(False))
+        self.profile.currentIndexChanged.connect(lambda _: self.enable_baud())
         self.out = PathRow("dir", os.path.join(os.path.expanduser("~"), "tape_restored"))
-        self.capture = QCheckBox("Also save the live input as WAV (to re-decode later)")
+        self.capture = QCheckBox("Also save heard signal as WAV (to re-decode later)")
         self.capture.setChecked(True)
         form = QFormLayout()
         form.addRow("Input device", dev_row)
@@ -240,22 +288,22 @@ class DecodeTab(QWidget):
         form.addRow("Restore into", self.out)
         form.addRow("", self.capture)
 
-        self.live = QPushButton("● Listen live")
         self.open = QPushButton("Decode WAV…")
-        self.stop_button = QPushButton("■ Stop")
-        clear = QPushButton("New session")
-        self.countdown = QCheckBox("5 s countdown before listening")
-        form.addRow("", self.countdown)
-        self.delay = Countdown(self.live)
-        self.delay.finished.connect(lambda: self.start(None))
-        self.live.clicked.connect(self.listen)
+        clean = QPushButton("Clean")
+        clean.setToolTip("Forget collected chunks and clear the log. Files on disk are kept.")
         self.open.clicked.connect(self.open_wav)
-        self.stop_button.clicked.connect(self.stop)
-        clear.clicked.connect(self.clear)
-        self.clear_button = clear
+        clean.clicked.connect(self.clean)
+        self.clean_button = clean
         actions = QHBoxLayout()
-        for b in (self.live, self.open, self.stop_button, clear):
+        for b in (self.open, clean):
             actions.addWidget(b)
+        # settings chosen by the user restart the listener; detected ones must not
+        for signal in (self.device.activated, self.mode.activated, self.profile.activated,
+                       self.auto.clicked, self.capture.clicked, self.baud.valueChanged):
+            signal.connect(lambda *_: self.restart())
+        self.watchdog = QTimer(self)
+        self.watchdog.setInterval(1000)
+        self.watchdog.timeout.connect(self.keep_listening)
 
         self.monitor = SignalMonitor()
         self.analyzer = QCheckBox("Show waveform analyzer")
@@ -274,6 +322,11 @@ class DecodeTab(QWidget):
         scroll.setMinimumHeight(260)
         inner = QVBoxLayout(header_box)
         inner.addWidget(self.header)
+        self.total_bar = QProgressBar()
+        self.total_bar.setRange(0, 1000)
+        self.total_bar.setValue(0)
+        self.total_bar.setFormat("All data: waiting")
+        inner.addWidget(self.total_bar)
         self.file_bar, self.eta_label = QProgressBar(), QLabel()
         inner.addWidget(self.file_bar)
         inner.addWidget(self.eta_label)
@@ -299,7 +352,7 @@ class DecodeTab(QWidget):
         lay.addWidget(split, 3)
         self.analyzer.toggled.connect(self.show_analyzer)
         self.load_devices()
-        self.set_running(False)
+        self.enable_format()
 
     def show_analyzer(self, on):
         """Hide the graphs; the input level and lock lines stay."""
@@ -318,41 +371,74 @@ class DecodeTab(QWidget):
         except Exception as e:
             self.device.addItem(f"Audio unavailable: {e}", None)
 
-    def set_running(self, running):
-        for w in (self.live, self.open, self.clear_button, self.device, self.out, self.auto):
-            w.setEnabled(not running)
+    def enable_format(self):
         for w in (self.mode, self.profile):
-            w.setEnabled(not running and not self.auto.isChecked())
-        self.baud.setEnabled(not running and not self.auto.isChecked()
-                             and self.profile.currentData() is None)
-        self.stop_button.setEnabled(running)
+            w.setEnabled(not self.auto.isChecked())
+        self.enable_baud()
 
-    def listen(self):
-        self.delay.start(self.countdown.isChecked())
-        if self.delay.active:
-            for w in (self.open, self.clear_button):
-                w.setEnabled(False)
-            self.stop_button.setEnabled(True)
+    def enable_baud(self):
+        """Also runs when detection sets the speed: it must not touch the other controls."""
+        self.baud.setEnabled(self.profile.isEnabled() and self.profile.currentData() is None)
+
+    def listen_always(self):
+        self.always = True
+        self.watchdog.start()
+        self.keep_listening()
+
+    def keep_listening(self):
+        """Also picks up a changed folder, and retries a device that failed or was unplugged."""
+        folder = self.out.text()
+        if self.assembler and folder and os.path.isdir(folder):
+            self.assembler.out_dir = folder
+        if self.writing():      # the deck passes our own output back to the input
+            return self.pause()
+        if self.paused:
+            self.paused = False
+            self.log.appendPlainText("Writing finished: listening again.")
+        if self.always and not (self.worker and self.worker.isRunning()) \
+                and time.monotonic() - self.failed_at > 10:
+            self.start(None)
+
+    def halt(self):
+        """End the current reader. Its queued results are still delivered."""
+        if self.worker:
+            self.worker.stopping = True
+            self.worker.wait(10000)
+
+    def pause(self):
+        """Stop the live reader; the watchdog starts it again when writing is over."""
+        if self.worker and self.worker.isRunning() and not self.worker.wav:
+            self.halt()
+            self.paused = True
+            self.log.appendPlainText("Listening paused while writing.")
+
+    def restart(self):
+        if self.always and not (self.worker and self.worker.isRunning() and self.worker.wav):
+            self.halt()
+            self.failed_at = -1e9
+            self.keep_listening()
 
     def open_wav(self):
         path = QFileDialog.getOpenFileName(self, "Recording", "", "WAV (*.wav)")[0]
         if path:
+            self.halt()         # listening resumes when the file is done
             self.start(path)
 
     def start(self, wav):
+        if self.worker and self.worker.isRunning():     # never two readers at once
+            return
         folder = self.out.text()
-        if not folder:
-            return QMessageBox.warning(self, "Decode", "Choose a folder for restored files.")
         try:
+            if not folder:
+                raise OSError("Choose a folder for restored files.")
             os.makedirs(folder, exist_ok=True)
         except OSError as e:
-            return QMessageBox.critical(self, "Decode", str(e))
+            self.failed_at = time.monotonic()
+            return self.log.appendPlainText(f"ERROR: {e}")
         if self.assembler is None:          # kept between takes so gaps can be filled
             self.assembler = Assembler(folder)
         self.assembler.out_dir = folder
-        capture = None
-        if not wav and self.capture.isChecked():
-            capture = os.path.join(folder, f"capture_{datetime.now():%Y%m%d_%H%M%S}.wav")
+        capture = not wav and self.capture.isChecked()
         self.monitor.trend.clear()
         self.reset_map()
         self.eta.reset()
@@ -368,30 +454,48 @@ class DecodeTab(QWidget):
         self.worker.packet.connect(self.on_packet)
         self.worker.listing.connect(self.on_listing)
         self.worker.test_block.connect(self.on_test_block)
-        self.worker.message.connect(self.log.appendPlainText)
+        self.worker.message.connect(self.on_message)
+        self.worker.take_started.connect(self.eta.reset)
         self.worker.progress_done.connect(lambda: self.progress.setValue(100))
-        self.worker.finished.connect(lambda: self.set_running(False))
-        self.set_running(True)
         self.worker.start()
 
+    def on_message(self, text):
+        if text.startswith("ERROR"):
+            self.failed_at = time.monotonic()
+        self.log.appendPlainText(text)
+
     def stop(self):
-        if self.delay.active:
-            self.delay.cancel()
-            self.set_running(False)
+        """Only when the program closes."""
+        self.always = False
+        self.watchdog.stop()
         if self.worker:
             self.worker.stopping = True
 
-    def clear(self):
+    def clean(self):
+        if self.worker:
+            for signal in (self.worker.status, self.worker.packet, self.worker.listing,
+                           self.worker.message, self.worker.detected, self.worker.test_block,
+                           self.worker.progress_done, self.worker.take_started):
+                signal.disconnect()     # nothing still queued may come back
+            self.halt()
+            self.worker = None
         self.assembler, self.current, self.done_ids = None, None, set()
         self.header.setText("Waiting for a file header…")
+        self.found_format.clear()
         self.chunk_label.clear()
         self.chunks.clear()
+        self.show_total()
         self.listed, self.seeded = set(), None
         self.log.clear()
+        self.monitor.clear()
+        self.monitor.trend.clear()
+        self.progress.setValue(0)
         self.reset_map()
         self.eta.reset()
         self.file_bar.setValue(0)
         self.eta_label.clear()
+        self.failed_at = -1e9
+        self.keep_listening()
 
     def on_format(self, mode, profile):
         text = f"Detected: {MODE_NAMES[mode]}, {profile.name}"
@@ -404,12 +508,20 @@ class DecodeTab(QWidget):
         if self.eta.fid is None:
             return
         left = self.eta.left(now)
-        self.file_bar.setValue(int(self.eta.fraction * 100))
         text = f"About {clock(left)} of this file left on tape" if left else "End of file reached"
         if self.eta.shuffled:       # any chunk may come at any time
-            self.file_bar.setValue(0)
             text = "Chunks are in random order: no time estimate"
         self.eta_label.setText(("Verified. " if self.eta.fid in self.done_ids else "") + text)
+
+    def show_total(self):
+        """Chunks held, data and parity, of all that is expected: the order does not matter."""
+        got, expected = self.chunks.counts()
+        self.total_bar.setValue(got * 1000 // expected if expected else 0)
+        self.total_bar.setFormat(f"All data: {got}/{expected} chunks  %p%" if expected
+                                 else "All data: waiting")
+        if self.current is not None:
+            got, expected = self.chunks.counts(self.current)
+            self.file_bar.setValue(got * 100 // expected if expected else 0)
 
     def reset_map(self):
         self.locator.reset()
@@ -432,6 +544,7 @@ class DecodeTab(QWidget):
         where = ("L", "R") if channel == "±" else (channel,)
         self.audio_blocks.append((now - seconds, now, where, KIND_COLORS[p.ptype],
                                   "done" if p.ok else "bad"))
+        del self.audio_blocks[:-20000]
         self.audio_time = max(self.audio_time, now)
         self.data_at = now
         self.locator.packet(fid, meta, p, channel, now)
@@ -522,7 +635,7 @@ class DecodeTab(QWidget):
         count, files, inside = listing
         ids = {}
         for number, fid, name, size, chunks, parity, folder in files:
-            self.chunks.describe(fid, name, chunks, (key, number), bool(folder))
+            self.chunks.describe(fid, name, chunks, (key, number), bool(folder), parity)
             ids[number] = fid
         for number, name in inside:     # may arrive in a later packet than its archive
             fid = ids.get(number) or next((i for i, e in self.chunks.files.items()
@@ -533,6 +646,7 @@ class DecodeTab(QWidget):
             self.listed.add(key)
             self.log.appendPlainText(f"Contents list found: {count} file(s) and folder(s)")
         self.chunks.refresh()
+        self.show_total()
 
     def seed_from_index(self):
         """Recordings without a contents list: show what the tape map knows about them."""
@@ -555,7 +669,8 @@ class DecodeTab(QWidget):
                                      (-1, int(local)), f["name"] in folders)
 
     def on_packet(self, channel, p, snap):
-        fid, total, meta, have, bad, saved, error, recovered, now, profile, mode = snap
+        fid, total, meta, have, bad, saved, error, recovered, now, profile, mode, parity, parity_bad = snap
+        self.current = fid
         self.eta.update(fid, meta, total, p, profile, mode, now)
         self.note_packet(channel, p, meta, fid, now, profile)
         self.show_eta(now)
@@ -579,12 +694,15 @@ class DecodeTab(QWidget):
             entry = self.chunks.files.get(fid)
             self.chunks.describe(fid, meta.get("n"), None,
                                  None if entry and entry["order"][0] == 0 else order,
-                                 bool(meta.get("d")))
+                                 bool(meta.get("d")), meta.get("g", 0) * meta.get("p", 0))
         self.chunks.receive(fid, total, have, bad, recovered, latest,
-                            "✔ saved" if saved else "✖ failed" if error else "")
+                            "✔ saved" if saved else "✖ failed" if error else "",
+                            parity, parity_bad, p.index if p.ptype == T_PARITY else None)
         self.seed_from_index()
         self.chunks.refresh()
-        self.chunk_label.setText(f"This file: chunks {len(have)}/{total}, bad {len(bad)}, "
+        self.show_total()
+        self.chunk_label.setText(f"This file: chunks {len(have)}/{total}, parity {len(parity)}/"
+                                 f"{self.chunks.files[fid]['parity']}, bad {len(bad) + len(parity_bad)}, "
                                  f"rebuilt {len(recovered)}")
         if fid not in self.done_ids and (saved or error):
             self.done_ids.add(fid)

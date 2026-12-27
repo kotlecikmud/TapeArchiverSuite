@@ -18,7 +18,7 @@ from ..planner import (GUARD, Planner, chosen_slot, free_slots, plan_text, short
 from ..player import Player
 from ..tapemap import capacity_bytes
 from ..progress import KINDS, Playback, clock, load_timeline, save_timeline
-from ..modulator import WaveShape, chunk_choices, duration, layout_parts, protect, write_wav
+from ..modulator import WaveShape, auto_edges, chunk_choices, duration, layout_parts, protect, write_wav
 from ..profiles import CANCEL, STEREO
 from .widgets import (KIND_COLORS, ChunkMap, Countdown, MapView, PathRow, TapeBar, chosen_profile, baud_box, tones_text,
                       mode_box, profile_box)
@@ -238,6 +238,7 @@ class EncodeTab(QWidget):
     def __init__(self, library):
         super().__init__()
         self.library, self.player = library, Player()
+        self.prepare_audio = lambda: None       # set by the main window
         self.free_mode = None       # the mode to go back to while a noise cancelling side locks it
         self.tape_map = QComboBox()
         self.margin = _spin(3, 0, 30, 0.5)
@@ -292,6 +293,9 @@ class EncodeTab(QWidget):
         self.rate.addItems(["48000", "44100", "96000"])
         self.level, self.spike = _spin(0.8, 0.05, 1.0), _spin(0.35, 0.0, 0.8)
         self.decay, self.leader = _spin(0.25, 0.02, 2.0), _spin(4, 0.5, 30, 0.5)
+        self.auto_wave = QCheckBox("Tune edge spike to the speed automatically")
+        self.auto_wave.setChecked(True)
+        self.wave_note = QLabel()
         self.tape, self.side, self.counter = QLineEdit(), QLineEdit("A"), QLineEdit()
         self.out = PathRow("save", os.path.join(os.path.expanduser("~"), "tape.wav"))
         self.max_minutes = _spin(45, 0, 180, 1)
@@ -317,6 +321,7 @@ class EncodeTab(QWidget):
                 ("", self.shuffle), ("", self.listing),
                 ("Max minutes per WAV (unmapped only, 0 = off)", self.max_minutes),
                 ("Sample rate", self.rate), ("Output level", self.level),
+                ("Waveform", self.auto_wave), ("", self.wave_note),
                 ("Edge spike amount", self.spike), ("Spike decay", self.decay),
                 ("Leader (s)", self.leader), ("Label (unmapped only)", self.tape), ("Side (unmapped only)", self.side),
                 ("Tape map", self.tape_map), ("Start counter", counter_row),
@@ -378,6 +383,10 @@ class EncodeTab(QWidget):
         self.part.currentIndexChanged.connect(lambda _: self.show_part())
         self.profile.currentIndexChanged.connect(lambda _: self.show_tones())
         self.baud.valueChanged.connect(lambda _: self.show_tones())
+        self.profile.currentIndexChanged.connect(lambda _: self.show_wave())
+        self.baud.valueChanged.connect(lambda _: self.show_wave())
+        self.auto_wave.toggled.connect(lambda _: self.show_wave())
+        self.show_wave()
         self.show_tones()
         self.load_devices()
         self.refresh_tapes()
@@ -391,6 +400,20 @@ class EncodeTab(QWidget):
         self.baud.valueChanged.connect(lambda _: self.show_space())
         for box in (self.mode, self.profile):
             box.currentIndexChanged.connect(lambda _: self.show_space())
+
+    def edges(self):
+        """(spike, decay) to write with: tuned to the speed, or as set by hand."""
+        if self.auto_wave.isChecked():
+            return auto_edges(chosen_profile(self.profile, self.baud.value()).baud)
+        return self.spike.value(), self.decay.value()
+
+    def show_wave(self):
+        auto = self.auto_wave.isChecked()
+        self.spike.setEnabled(not auto)
+        self.decay.setEnabled(not auto)
+        spike, decay = self.edges()
+        self.wave_note.setText(f"Automatic: spike {spike:.2f}, decay {decay:.2f}" if auto
+                               else "Manual: the values below are used")
 
     def show_tones(self):
         """The baud rate is editable for a custom speed; the tones always follow it."""
@@ -542,8 +565,8 @@ class EncodeTab(QWidget):
         paths = [self.files.item(i).text() for i in range(self.files.count())]
         if not paths or not self.out.text():
             return QMessageBox.warning(self, "Encode", "Add files or folders and choose an output WAV.")
-        shape = WaveShape(int(self.rate.currentText()), self.level.value(), self.spike.value(),
-                          self.decay.value(), self.leader.value())
+        shape = WaveShape(int(self.rate.currentText()), self.level.value(), *self.edges(),
+                          self.leader.value())
         tape = {"tape": self.tape.text(), "side": self.side.text(), "counter": self.counter.text()}
         mode = self.mode.currentData()
         chosen, mapped = None, self.selected_tape()
@@ -665,7 +688,14 @@ class EncodeTab(QWidget):
         try:
             self.stop_playback()
             path = self.part.currentData() or self.out.text()
-            seconds = self.player.play(path, self.device.currentData())
+            self.prepare_audio()
+            device = self.device.currentData()
+            if device is not None:      # numbers may change on reload: find it by name
+                import sounddevice as sd
+                device = next((i for i, d in enumerate(sd.query_devices())
+                               if d["name"] == self.device.currentText()
+                               and d["max_output_channels"] > 0), device)
+            seconds = self.player.play(path, device)
             self.begin_progress(path, seconds, self.player.latency)
             self.status.setText("Playing. Start the deck recording before the leader ends.")
         except Exception as e:
@@ -833,5 +863,7 @@ class EncodeTab(QWidget):
                          f"All parts: {clock(s['all_left'])} left")
         self.file_bar.setValue(int(s["fraction"] * 100))
         self.file_bar.setFormat(f"File %p%  ({clock(s['file_left'])} left)")
-        latest = next((i for _, kind, i in s["writing"] if kind == T_DATA), -1)
-        self.chunk_map.set_state(info["chunks"], s["written"], set(), latest)
+        latest = next((i if kind == T_DATA else info["chunks"] + i
+                       for _, kind, i in s["writing"] if kind in counts), -1)
+        self.chunk_map.set_state(info["chunks"], s["written"], set(), latest,
+                                 parity=info["parity"], phave=s["written_parity"])

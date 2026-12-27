@@ -10,4 +10,5 @@ if __name__ == "__main__":
     app.setStyle("Fusion")
     window = MainWindow()
     window.show()
+    window.decode.listen_always()      # reading from tape is always on
     sys.exit(app.exec())

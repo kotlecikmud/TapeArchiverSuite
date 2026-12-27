@@ -279,6 +279,7 @@ class Incoming:
     chunks: dict = field(default_factory=dict)
     bad: set = field(default_factory=set)
     parity: dict = field(default_factory=dict)
+    parity_bad: set = field(default_factory=set)
     recovered: set = field(default_factory=set)
     saved_to: str = None
     error: str = None
@@ -397,6 +398,8 @@ class Assembler:
         if not p.ok:
             if p.ptype == T_DATA and p.index not in f.chunks:
                 f.bad.add(p.index)
+            elif p.ptype == T_PARITY and p.index not in f.parity:
+                f.parity_bad.add(p.index)
             return f
         if p.offset is not None:
             p = self._join(f, p)
@@ -413,6 +416,7 @@ class Assembler:
             f.recovered.discard(p.index)
         elif p.ptype == T_PARITY:
             f.parity[p.index] = p.payload
+            f.parity_bad.discard(p.index)
         if f.meta and not f.saved_to and not f.error:
             self._repair(f)
             if all(i in f.chunks for i in range(f.total)):

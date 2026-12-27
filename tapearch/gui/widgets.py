@@ -131,6 +131,14 @@ class SignalMonitor(QWidget):
         self.clock.setText(text + f", framing errors {st['framing_errors']}")
 
 
+def paint_parity(p, x, y, size, have, bad):
+    """Parity cell: purple when held, red when damaged, else grey with a purple frame."""
+    p.fillRect(x, y, size, size, PARITY if have else RED if bad else GRID)
+    if not have:
+        p.setPen(PARITY)
+        p.drawRect(x, y, size - 1, size - 1)
+
+
 class ChunkMap(QWidget):
     """One cell per chunk: grey missing, green received, red bad; outline = latest."""
     CELL = 12
@@ -139,23 +147,29 @@ class ChunkMap(QWidget):
         super().__init__()
         self.total, self.have, self.bad, self.latest = 0, set(), set(), -1
         self.recovered = set()
+        self.parity, self.phave = 0, set()
         self.setMinimumHeight(64)
         self.setMouseTracking(True)
 
-    def set_state(self, total, have, bad, latest, recovered=frozenset()):
+    def set_state(self, total, have, bad, latest, recovered=frozenset(), parity=0,
+                  phave=frozenset()):
+        self.parity, self.phave = parity, phave
         self.recovered = recovered
         self.total, self.have, self.bad, self.latest = total, have, bad, latest
         cols = max(1, self.width() // self.CELL)
-        self.setMinimumHeight(max(64, -(-total // cols) * self.CELL))
+        self.setMinimumHeight(max(64, -(-(total + parity) // cols) * self.CELL))
         self.update()
 
     def paintEvent(self, _):
         p = QPainter(self)
         cols = max(1, self.width() // self.CELL)
-        for i in range(self.total):
+        for i in range(self.total + self.parity):
             x, y = i % cols * self.CELL, i // cols * self.CELL
             color = BLUE if i in self.recovered else GREEN if i in self.have else RED if i in self.bad else GRID
-            p.fillRect(x, y, self.CELL - 2, self.CELL - 2, color)
+            if i < self.total:
+                p.fillRect(x, y, self.CELL - 2, self.CELL - 2, color)
+            else:
+                paint_parity(p, x, y, self.CELL - 2, i - self.total in self.phave, False)
             if i == self.latest:
                 p.setPen(AMBER)
                 p.drawRect(x, y, self.CELL - 2, self.CELL - 2)
@@ -164,7 +178,11 @@ class ChunkMap(QWidget):
         cols = max(1, self.width() // self.CELL)
         pos = e.position()
         i = int(pos.y()) // self.CELL * cols + int(pos.x()) // self.CELL
-        if 0 <= i < self.total:
+        if self.total <= i < self.total + self.parity:
+            j = i - self.total
+            state = "written" if j in self.phave else "not written yet"
+            QToolTip.showText(e.globalPosition().toPoint(), f"parity {j}: {state}", self)
+        elif 0 <= i < self.total:
             state = "rebuilt from parity" if i in self.recovered else "OK" if i in self.have else "CRC error" if i in self.bad else "missing"
             QToolTip.showText(e.globalPosition().toPoint(), f"chunk ID {i}: {state}", self)
 
@@ -190,16 +208,18 @@ class FileMap(QWidget):
     def entry(self, fid):
         if fid not in self.files:
             self.files[fid] = dict(name=None, total=0, order=(1, len(self.files)), folder=False,
-                                   inside=[], have=set(), bad=set(), recovered=set(), state="")
+                                   inside=[], have=set(), bad=set(), recovered=set(), state="",
+                                   parity=0, phave=set(), pbad=set())
         return self.files[fid]
 
-    def describe(self, fid, name=None, total=None, order=None, folder=False):
+    def describe(self, fid, name=None, total=None, order=None, folder=False, parity=0):
         """What is known about a file before (or without) receiving it."""
         e = self.entry(fid)
         e["name"] = name or e["name"]
         e["total"] = e["total"] if total is None else total
         e["order"] = self.order_key(*order) if order else e["order"]
         e["folder"] = folder or e["folder"]
+        e["parity"] = max(e["parity"], parity)
         self.dirty = True
 
     @staticmethod
@@ -215,12 +235,24 @@ class FileMap(QWidget):
             e["inside"].append(name)
             self.dirty = True
 
-    def receive(self, fid, total, have, bad, recovered, latest=None, state=""):
+    def receive(self, fid, total, have, bad, recovered, latest=None, state="",
+                phave=frozenset(), pbad=frozenset(), platest=None):
         e = self.entry(fid)
-        self.dirty |= total != e["total"]
-        e.update(total=total, have=have, bad=bad, recovered=recovered, state=state)
+        parity = max([e["parity"], *(i + 1 for i in phave | pbad)])
+        self.dirty |= total != e["total"] or parity != e["parity"]
+        e.update(total=total, have=have, bad=bad, recovered=recovered, state=state,
+                 parity=parity, phave=phave, pbad=pbad)
         if latest is not None:
             self.latest = fid, latest
+        elif platest is not None:       # parity cells follow the data cells
+            self.latest = fid, total + platest
+
+    def counts(self, fid=None):
+        """(chunks held, chunks expected), data and parity; one file or all known ones."""
+        entries = [e for k, e in self.files.items()
+                   if (fid is None or k == fid) and not e["folder"]]
+        return (sum(len(e["have"]) + len(e["phave"]) for e in entries),
+                sum(e["total"] + e["parity"] for e in entries))
 
     def refresh(self):
         if self.dirty:
@@ -259,9 +291,10 @@ class FileMap(QWidget):
             depth = len(parts) - 1
             line(depth, fid, parts[-1])
             indent = (depth + 1) * self.INDENT
-            if e["total"]:
+            cells = e["total"] + e["parity"]
+            if cells:
                 rows.append((y, indent, fid, "", True))
-                y += -(-e["total"] // cols(indent)) * self.CELL + 2
+                y += -(-cells // cols(indent)) * self.CELL + 2
             for name in e["inside"]:
                 line(depth + 1, None, name)
         self.rows, self.dirty = rows, False
@@ -280,18 +313,23 @@ class FileMap(QWidget):
                     continue
                 if e:
                     text += f"   {len(e['have'])}/{e['total']}" if e["total"] else "   (empty)"
+                    text += f"  parity {len(e['phave'])}/{e['parity']}" if e["parity"] else ""
                     text += f"  {e['state']}" if e["state"] else ""
                 p.setPen(text_color)
                 p.drawText(indent, top + self.LINE - 5, text)
                 continue
             cols = max(1, (self.width() - indent) // self.CELL)
             start = max(0, (first - top) // self.CELL) * cols
-            stop = min(e["total"], ((last - top) // self.CELL + 1) * cols)
+            stop = min(e["total"] + e["parity"], ((last - top) // self.CELL + 1) * cols)
             for i in range(start, stop):
                 x, y = indent + i % cols * self.CELL, top + i // cols * self.CELL
-                color = (BLUE if i in e["recovered"] else GREEN if i in e["have"] else
-                         RED if i in e["bad"] else GRID)
-                p.fillRect(x, y, self.CELL - 2, self.CELL - 2, color)
+                j = i - e["total"]
+                if j >= 0:
+                    paint_parity(p, x, y, self.CELL - 2, j in e["phave"], j in e["pbad"])
+                else:
+                    color = (BLUE if i in e["recovered"] else GREEN if i in e["have"] else
+                             RED if i in e["bad"] else GRID)
+                    p.fillRect(x, y, self.CELL - 2, self.CELL - 2, color)
                 if self.latest == (fid, i):
                     p.setPen(AMBER)
                     p.drawRect(x, y, self.CELL - 2, self.CELL - 2)
@@ -304,7 +342,13 @@ class FileMap(QWidget):
             e, cols = self.files[fid], max(1, (self.width() - indent) // self.CELL)
             column = int(pos.x() - indent) // self.CELL
             i = int(pos.y() - top) // self.CELL * cols + column
-            if pos.y() >= top and 0 <= column < cols and 0 <= i < e["total"]:
+            if pos.y() >= top and 0 <= column < cols and 0 <= i < e["total"] + e["parity"]:
+                j = i - e["total"]
+                if j >= 0:
+                    state = "OK" if j in e["phave"] else "CRC error" if j in e["pbad"] else "missing"
+                    return QToolTip.showText(
+                        event.globalPosition().toPoint(),
+                        f"{e['name'] or 'unknown file'}, parity {j}: {state}", self)
                 state = ("rebuilt from parity" if i in e["recovered"] else "OK" if i in e["have"]
                          else "CRC error" if i in e["bad"] else "missing")
                 return QToolTip.showText(event.globalPosition().toPoint(),

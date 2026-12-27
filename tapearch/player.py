@@ -2,6 +2,13 @@
 import wave
 
 
+def restart_audio():
+    """Reload PortAudio, as a program restart would. No stream may be open."""
+    import sounddevice as sd
+    sd._terminate()         # sounddevice has no public call for this
+    sd._initialize()
+
+
 class Player:
     def __init__(self):
         self.stream = self.wav = None

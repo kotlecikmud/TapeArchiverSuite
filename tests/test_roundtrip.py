@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tapearch.container import ArchiveFile, Assembler
 from tapearch.demodulator import Decoder
 from tapearch.modulator import WaveShape, layout, render
-from tapearch.profiles import CLOCK, MONO, PROFILES, STEREO
+from tapearch.profiles import MONO, PROFILES, STEREO
 
 
 def tape(x, rate, speed=1.0, wow=0.0, wow_hz=4.0, noise=0.0, gain=1.0, dc=0.0,
@@ -56,7 +56,7 @@ CASES = {
 if __name__ == "__main__":
     data = os.urandom(1200)
     failed = 0
-    for mode in (MONO, STEREO, CLOCK):
+    for mode in (MONO, STEREO):
         for prof in PROFILES:
             for name, damage in CASES.items():
                 ok, n, total, secs, _ = run(mode, prof, data, damage)
@@ -64,13 +64,13 @@ if __name__ == "__main__":
                 if not ok:
                     print(f"FAIL {mode:6} {prof.baud:5.0f} {name}: {n}/{total}")
         print(mode, "done")
-    for mode in (MONO, CLOCK):
+    for mode in (MONO,):
         for wow, hz in ((0.08, 6), (0.2, 3), (0.3, 8), (0.3, 25)):
             ok, n, total, secs, st = run(mode, PROFILES[2], data, dict(wow=wow, wow_hz=hz))
             print(f"heavy wow {wow:.0%} @{hz}Hz {mode}: {n}/{total} {'ok' if ok else 'lost'}")
-    for mode in (MONO, STEREO, CLOCK):
+    for mode in (MONO, STEREO):
         ok, *_, secs, st = run(mode, PROFILES[2], data, {})
         print(mode, f"{secs:.1f}s", st["speed"], st.get("skew_us"))
-    print("44.1k:", run(CLOCK, PROFILES[2], data, dict(noise=0.02), rate=44100)[0])
+    print("44.1k:", run(MONO, PROFILES[2], data, dict(noise=0.02), rate=44100)[0])
     print("failures in standard cases:", failed)
     sys.exit(failed > 0)

@@ -14,7 +14,12 @@ from . import fec
 
 MAGIC = b"\xA5\x5A"
 HEAD = struct.Struct(">2sBBIHHH")   # magic, version, type, file id, index, total, length
-T_META, T_DATA, T_PARITY, T_MAP = 1, 2, 3, 4
+T_META, T_DATA, T_PARITY, T_MAP, T_PIECE, T_LIST = 1, 2, 3, 4, 5, 6
+LIST_BLOCK = 300    # bytes of contents list per packet, before compression
+# A chunk that does not fit where the tape has room is cut into pieces. Each piece packet starts
+# with: T_DATA or T_PARITY, offset in the chunk, length of the whole chunk.
+PIECE = struct.Struct(">BHH")
+PACKET_OVERHEAD = HEAD.size + 2 + 4
 MAX_CHUNKS = 0xFFFF
 MAX_FILE = 64 * 1024 * 1024
 
@@ -55,6 +60,18 @@ class Packet:
     index: int
     total: int
     payload: bytes = b""
+    offset: int = None      # set, with length, if the payload is only a piece of a chunk
+    length: int = None
+
+
+def _packet(ok, ptype, fid, index, total, payload):
+    """Pieces get the type of their chunk, so only the Assembler has to tell them apart."""
+    offset = length = None
+    if ptype == T_PIECE:
+        kind, offset, length = PIECE.unpack(payload[:PIECE.size].ljust(PIECE.size, b"\0"))
+        ptype = kind if kind == T_PARITY else T_DATA    # a damaged one may say anything
+        payload = payload[PIECE.size:]
+    return Packet(ok, ptype, fid, index, total, payload if ok else b"", offset, length)
 
 
 class PacketParser:
@@ -85,7 +102,7 @@ class PacketParser:
                 return out
             payload = bytes(self.buf[self.FULL:end - 4])
             ok = zlib.crc32(head + payload) == int.from_bytes(self.buf[end - 4:end], "big")
-            out.append(Packet(ok, ptype, fid, index, total, payload if ok else b""))
+            out.append(_packet(ok, ptype, fid, index, total, payload))
             del self.buf[:end if ok else 2]
 
     def flush(self):
@@ -106,6 +123,7 @@ class ArchiveFile:
     meta: dict
     chunks: list
     parity: list = field(default_factory=list)
+    contents: list = field(default_factory=list)    # names inside a one-file archive
 
     @classmethod
     def from_path(cls, path, compression="auto", chunk_size=256, name=None):
@@ -117,27 +135,70 @@ class ArchiveFile:
         if not folder:
             with open(path, "rb") as f:
                 raw = f.read()
+        return cls._build(path, raw, compression, chunk_size, name or os.path.basename(path),
+                          os.path.getmtime(path), {"d": 1} if folder else {})
+
+    @classmethod
+    def solid(cls, sources, compression="auto", chunk_size=256):
+        """All of collect()'s [(path, name)] as one file, compressed as a single stream.
+
+        Layout: length of the list (4 bytes), JSON [[name, size or -1 for a folder, mtime]],
+        then the contents of the files in that order.
+        """
+        listing, data, total = [], [], 0
+        for path, name in sources:
+            size, body = -1, b""
+            if not os.path.isdir(path):
+                total += os.path.getsize(path)
+                if total > MAX_FILE:
+                    break
+                with open(path, "rb") as f:
+                    body = f.read()
+                size = len(body)
+            listing.append([name, size, int(os.path.getmtime(path))])
+            data.append(body)
+        head = json.dumps(listing, separators=(",", ":")).encode()
+        raw = b"".join([len(head).to_bytes(4, "big"), head, *data])
+        if total > MAX_FILE or len(raw) > MAX_FILE:
+            raise ValueError(f"One archive can hold {MAX_FILE // 2**20} MB at most")
+        roots = ", ".join(dict.fromkeys(name.split("/")[0] for _, name in sources))
+        if len(roots) > 60:
+            roots = roots[:57] + "..."
+        count = sum(size >= 0 for _, size, _ in listing)
+        made = cls._build("", raw, compression, chunk_size, f"{roots} [{count} files].tapearc",
+                          max(m for *_, m in listing), {"a": 1})
+        made.contents = [name + ("/" if size < 0 else "") for name, size, _ in listing]
+        return made
+
+    @classmethod
+    def _build(cls, path, raw, compression, chunk_size, name, mtime, extra):
         method, packed = compress(raw, compression)
         chunks = [packed[i:i + chunk_size] for i in range(0, len(packed), chunk_size)]
         if len(chunks) > MAX_CHUNKS:
             raise ValueError("Too many chunks, use a larger chunk size")
-        meta = {"n": name or os.path.basename(path), "s": len(raw),
-                "m": int(os.path.getmtime(path)), "h": hashlib.sha256(raw).hexdigest(),
-                "c": method, "z": len(packed), "k": chunk_size}
-        if folder:
-            meta["d"] = 1
-        seed = f"{meta['h']}|{meta['n']}|{method}|{chunk_size}|{int(folder)}".encode()
-        fid = int.from_bytes(hashlib.sha256(seed).digest()[:4], "big")
-        return cls(path, fid, meta, chunks)
+        meta = {"n": name, "s": len(raw), "m": int(mtime), "h": hashlib.sha256(raw).hexdigest(),
+                "c": method, "z": len(packed), "k": chunk_size, **extra}
+        return cls(path, _file_id(meta), meta, chunks)
+
+    def resized(self, chunk_size):
+        """The same file cut into chunks of another size, without parity. None: too many."""
+        packed = b"".join(self.chunks)
+        chunks = [packed[i:i + chunk_size] for i in range(0, len(packed), chunk_size)]
+        if len(chunks) > MAX_CHUNKS:
+            return None
+        meta = {k: v for k, v in self.meta.items() if k not in ("g", "p")}
+        meta["k"] = chunk_size
+        return ArchiveFile(self.path, _file_id(meta), meta, chunks, contents=self.contents)
 
     def meta_packet(self):
         return build_packet(T_META, self.file_id, 0, len(self.chunks),
                             json.dumps(self.meta, separators=(",", ":")).encode())
 
-    def protect(self, groups, m):
-        """Add m parity chunks per group."""
+    def protect(self, groups, m, dry=False):
+        """Add m parity chunks per group. dry: blanks of the right size, to measure with."""
         self.meta.update(g=groups, p=m)
-        self.parity = fec.encode(self.chunks, groups, m)
+        self.parity = [bytes(len(self.chunks[0]))] * (groups * m) if dry \
+            else fec.encode(self.chunks, groups, m)
         seed = f"{self.meta['h']}|{self.meta['n']}|{self.meta['c']}|{self.meta['k']}|{groups}|{m}"
         self.file_id = int.from_bytes(hashlib.sha256(seed.encode()).digest()[:4], "big")
 
@@ -146,6 +207,68 @@ class ArchiveFile:
 
     def data_packet(self, i):
         return build_packet(T_DATA, self.file_id, i, len(self.chunks), self.chunks[i])
+
+    def chunk(self, ptype, i):
+        return (self.chunks if ptype == T_DATA else self.parity)[i]
+
+    def piece_packet(self, ptype, i, offset, size):
+        data = self.chunk(ptype, i)
+        return build_packet(T_PIECE, self.file_id, i, len(self.chunks),
+                            PIECE.pack(ptype, offset, len(data)) + data[offset:offset + size])
+
+
+def _file_id(meta):
+    seed = f"{meta['h']}|{meta['n']}|{meta['c']}|{meta['k']}|{int('d' in meta)}".encode()
+    return int.from_bytes(hashlib.sha256(seed).digest()[:4], "big")
+
+
+def list_packets(files):
+    """The contents of a whole archive set, written at the start and end of every recording.
+
+    Rows: [number, file id, name, size, data chunks, parity chunks, is folder], and
+    [number, name] for each name inside a one-file archive. Every packet is compressed on
+    its own, so whichever packets survive can be used.
+    """
+    rows = []
+    for i, f in enumerate(files):
+        rows.append([i, f.file_id, f.meta["n"], f.meta["s"], len(f.chunks), len(f.parity),
+                     int(bool(f.meta.get("d")))])
+        rows += [[i, name] for name in f.contents]
+    groups, size = [[]], 0
+    for row in rows:
+        length = len(json.dumps(row, separators=(",", ":")))
+        if groups[-1] and size + length > LIST_BLOCK:
+            groups.append([])
+            size = 0
+        groups[-1].append(row)
+        size += length
+    if len(groups) > MAX_CHUNKS:
+        raise ValueError("Too many files for one contents list")
+    if files and "set" in files[0].meta:        # the same job number as in the file headers
+        key = int(files[0].meta["set"][0], 16)
+    else:
+        key = int.from_bytes(hashlib.sha256(" ".join(str(f.file_id) for f in files).encode())
+                             .digest()[:4], "big")
+    return [build_packet(T_LIST, key, i, len(groups), zlib.compress(
+        json.dumps([len(files), group], separators=(",", ":")).encode(), 9))
+        for i, group in enumerate(groups)]
+
+
+def read_list(payload):
+    """(number of files, file rows, content rows) of one packet; damaged rows are dropped."""
+    try:
+        count, rows = json.loads(zlib.decompressobj().decompress(payload, 1 << 17))
+        files, inside = [], []
+        for row in rows:
+            if len(row) == 7 and isinstance(row[2], str) \
+                    and all(type(row[i]) is int and row[i] >= 0 for i in (0, 1, 3, 4, 5, 6)) \
+                    and row[4] <= MAX_CHUNKS:
+                files.append(row)
+            elif len(row) == 2 and type(row[0]) is int and isinstance(row[1], str):
+                inside.append(row)
+        return int(count), files, inside
+    except (ValueError, TypeError, zlib.error, RecursionError):
+        return 0, [], []
 
 
 @dataclass
@@ -159,6 +282,7 @@ class Incoming:
     recovered: set = field(default_factory=set)
     saved_to: str = None
     error: str = None
+    pieces: dict = field(default_factory=dict)      # (type, index) -> [buffer, [[from, to]]]
 
 
 def collect(paths):
@@ -229,19 +353,55 @@ def safe_target(folder, name, sha=None):
     return path
 
 
+def unpack_solid(raw, out_dir):
+    """Restore the files of a one-file archive (see ArchiveFile.solid)."""
+    at = 4 + int.from_bytes(raw[:4], "big")
+    entries = []
+    for name, size, mtime in json.loads(raw[4:at]):     # check all before writing any
+        body = None
+        if size >= 0:
+            body, at = raw[at:at + size], at + size
+        elif size != -1:
+            raise ValueError("damaged archive list")
+        safe_path(out_dir, name)
+        entries.append((name, body, mtime))
+    if at != len(raw):
+        raise ValueError("archive size mismatch")
+    for name, body, mtime in entries:
+        if body is None:
+            path = safe_path(out_dir, name)
+            os.makedirs(path, exist_ok=True)
+        else:
+            path = safe_target(out_dir, name, hashlib.sha256(body).hexdigest())
+            with open(path, "wb") as out:
+                out.write(body)
+        os.utime(path, (mtime, mtime))
+
+
 class Assembler:
     """Collects packets, possibly over several takes, and restores verified files."""
 
     def __init__(self, out_dir):
         self.out_dir = out_dir
         self.files = {}
+        self.listed = {}        # file id -> (set, row of the contents list)
 
     def add(self, p):
+        """The file the packet belongs to; None for a piece of the contents list."""
+        if p.ptype == T_LIST:
+            if p.ok:
+                for row in read_list(p.payload)[1]:
+                    self.listed[row[1]] = p.file_id, row
+            return None
         f = self.files.setdefault(p.file_id, Incoming(p.file_id, p.total))
         if not p.ok:
             if p.ptype == T_DATA and p.index not in f.chunks:
                 f.bad.add(p.index)
             return f
+        if p.offset is not None:
+            p = self._join(f, p)
+            if p is None:           # the rest of the chunk has not been heard yet
+                return f
         if p.ptype == T_META:
             try:
                 f.meta, f.total = json.loads(p.payload), p.total
@@ -259,8 +419,35 @@ class Assembler:
                 self._restore(f)
         return f
 
+    def _join(self, f, p):
+        """The whole chunk as a packet once all its bytes are in, else None.
+
+        Pieces may come from different passes, takes or recordings, cut in different places.
+        """
+        end = p.offset + len(p.payload)
+        if end > p.length:
+            return None
+        key = p.ptype, p.index
+        buf, have = f.pieces.get(key, (None, []))
+        if buf is None or len(buf) != p.length:
+            buf, have = bytearray(p.length), []
+        buf[p.offset:end] = p.payload
+        merged = []
+        for a, b in sorted(have + [[p.offset, end]]):
+            if merged and a <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        if merged != [[0, p.length]]:
+            f.pieces[key] = buf, merged
+            return None
+        f.pieces.pop(key, None)
+        return Packet(True, p.ptype, p.file_id, p.index, p.total, bytes(buf))
+
     def missing_entries(self):
-        """Entries announced by a recording's headers but not heard at all."""
+        """Entries announced by a contents list or headers but not heard at all."""
+        if self.listed:
+            return len(set(self.listed) - set(self.files))
         sets = {}
         for f in self.files.values():
             if f.meta and "set" in f.meta:
@@ -289,6 +476,10 @@ class Assembler:
             if hashlib.sha256(raw).hexdigest() != m["h"]:
                 raise ValueError("SHA-256 mismatch")
             os.makedirs(self.out_dir, exist_ok=True)
+            if m.get("a"):
+                unpack_solid(raw, self.out_dir)
+                f.saved_to = self.out_dir
+                return
             if m.get("d"):
                 path = safe_path(self.out_dir, m["n"])
                 os.makedirs(path, exist_ok=True)

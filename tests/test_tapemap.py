@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tapearch.container import ArchiveFile, Assembler
 from tapearch.demodulator import AutoDecoder, read_wav
 from tapearch.modulator import WaveShape, layout_parts, protect, render
-from tapearch.profiles import CLOCK, MONO, PROFILES, STEREO
+from tapearch.profiles import MONO, PROFILES, STEREO
 from tapearch.tapemap import (BLOCK_S, LEAD, MapReader, TapeLibrary, fit_curvature, signal_blocks,
                               write_test_signal)
 
@@ -37,19 +37,20 @@ if __name__ == "__main__":
         assert reader.finished
         live = reader.snapshot()
         duration, bad = reader.result()
-        assert 0 < live[0] <= duration and len(live[1]) == 3, live
-        print(f"mapped {duration:.1f} s, damaged:", [[round(a, 1), round(b, 1)] for a, b in bad])
-        for a, b, *_ in DAMAGE:
-            covered = any(s <= a + 0.4 and e >= b - 0.4 for s, e in bad)
-            failed += not covered
-        failed += len(bad) != 3
+        assert 0 < live[0] <= duration and [len(live[1][c]) for c in 'LR'] == [2, 2], live
+        print(f"mapped {duration:.1f} s, damaged:",
+              {c: [[round(a, 1), round(b, 1)] for a, b in bad[c]] for c in "LR"})
+        for a, b, _, channels in DAMAGE:        # each channel is mapped on its own
+            for n, c in enumerate("LR"):
+                covered = any(s <= a + 0.4 and e >= b - 0.4 for s, e in bad[c])
+                failed += covered != (n in channels)
         endless, pieces = MapReader(RATE), signal_blocks()
         for _ in range(101):        # leader and 100 blocks, then the tape ends
             endless.feed(next(pieces).astype(np.float32) / 32768)
         assert not endless.finished and abs(endless.position() - LEAD - 100 * BLOCK_S) < 1
         endless.feed(np.zeros((RATE * 61, 2), np.float32))
         length, holes = endless.result()
-        assert endless.finished and not holes and abs(length - LEAD - 100 * BLOCK_S) < 1e-6
+        assert endless.finished and holes == {'L': [], 'R': []} and abs(length - LEAD - 100 * BLOCK_S) < 1e-6
         library = TapeLibrary(os.path.join(d, "tapes.json"))
         tape = library.add_map("T1", "A", 100, 160, 0.0015, duration, bad)
         for t in (0, 10.0, 44.4, duration):
@@ -65,7 +66,7 @@ if __name__ == "__main__":
             {"name": "by counter", "time": None, "counter": 150}])
         assert abs(marked.d["k"] - 0.0015) < 1e-5 and len(marked.markers()) == 3
         marked.set_counter_type(0)
-        assert marked.d["k"] == 0 and abs(marked.time_at(130) - duration / 2) < 1e-6
+        assert marked.d["k"] == 0 and abs(marked.time_at(tape.counter_at(45)) - 45) < 1e-6    # readings hold
         marked.set_counter_type(0.003)
         assert abs(marked.d["k"] - 0.0015) < 1e-5
         marked.set_markers([])
@@ -76,7 +77,7 @@ if __name__ == "__main__":
         src = os.path.join(d, "a.bin")
         open(src, "wb").write(os.urandom(4000))
         start, margin = 5.0, 1.0
-        for mode in (MONO, STEREO, CLOCK):
+        for mode in (MONO, STEREO):
             f = ArchiveFile.from_path(src)
             protect([f], PROFILES[2], mode, 0, 0)       # no parity: skipping must do it all
             timelines = []

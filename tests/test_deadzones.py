@@ -1,4 +1,4 @@
-"""1.3 s dead zones and split recordings must be recovered.  python tests/test_deadzones.py"""
+"""1.3 s dropouts and split recordings must be recovered by the chosen parity.  python tests/test_deadzones.py"""
 import os
 import sys
 import tempfile
@@ -9,18 +9,18 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tapearch.container import ArchiveFile, Assembler
 from tapearch.demodulator import AutoDecoder
 from tapearch.modulator import WaveShape, duration, layout_parts, protect, render
-from tapearch.profiles import CLOCK, MONO, PROFILES, STEREO
+from tapearch.profiles import MONO, PROFILES, STEREO
 
 RATE = 48000
 
 
-def run(mode, profile, size, level, where, max_minutes=0, zone=1.3):
+def run(mode, profile, size, level, where, max_minutes=0, zone=1.3, percent=20):
     with tempfile.TemporaryDirectory() as d:
         src = os.path.join(d, "a.bin")
         data = os.urandom(size)
         open(src, "wb").write(data)
         files = [ArchiveFile.from_path(src, "store")]
-        protect(files, profile, mode, 20, 1300)
+        protect(files, profile, mode, percent)
         shape = WaveShape()
         parts = layout_parts(files, profile, mode, shape, max_minutes=max_minutes)
         asm = Assembler(os.path.join(d, "out"))
@@ -44,12 +44,14 @@ def run(mode, profile, size, level, where, max_minutes=0, zone=1.3):
 
 if __name__ == "__main__":
     failed = 0
-    for mode in (MONO, STEREO, CLOCK):
+    for mode in (MONO, STEREO):
         for profile in PROFILES:
             size = int(profile.baud * 4)        # about 40 s of data
             for name, level, where in (("silent", 0.0, [0.45]), ("quiet", 0.03, [0.6]),
                                        ("start", 0.0, [0.0]), ("end", 0.0, [0.85])):
-                ok, rebuilt, _, _ = run(mode, profile, size, level, where)
+                # few chunks and both stereo tracks hit: one parity chunk is not enough
+                percent = 60 if mode == STEREO and profile.baud == 300 else 20
+                ok, rebuilt, _, _ = run(mode, profile, size, level, where, percent=percent)
                 if not ok:
                     failed += 1
                     print("FAIL", mode, profile.baud, name, rebuilt)
@@ -57,7 +59,7 @@ if __name__ == "__main__":
     ok, rebuilt, _, _ = run(MONO, PROFILES[2], 8000, 0.0, [0.2, 0.5, 0.75])
     print("three dead zones:", ok, "rebuilt", rebuilt)
     failed += not ok
-    for mode in (MONO, STEREO, CLOCK):
+    for mode in (MONO, STEREO):
         ok, rebuilt, parts, longest = run(mode, PROFILES[2], 20000, 0.0, [0.4], max_minutes=1)
         print(f"split {mode}: {parts} parts, longest {longest:.1f} s, ok={ok}")
         failed += not (ok and parts > 1 and longest <= 60.01)

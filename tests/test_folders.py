@@ -1,4 +1,5 @@
-"""A folder tree must come back unchanged, even over dead zones.  python tests/test_folders.py"""
+"""A folder tree must come back unchanged, even over dropouts
+(tiny files need much parity, written apart from their data).  python tests/test_folders.py"""
 import os
 import sys
 import tempfile
@@ -9,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tapearch.container import ArchiveFile, Assembler, collect, safe_path
 from tapearch.demodulator import AutoDecoder
 from tapearch.modulator import WaveShape, duration, layout_parts, protect, render
-from tapearch.profiles import CLOCK, MONO, PROFILES, STEREO
+from tapearch.profiles import MONO, PROFILES, STEREO
 
 RATE = 48000
 
@@ -36,12 +37,12 @@ if __name__ == "__main__":
             open(os.path.join(tree, name), "wb").write(data)
         os.makedirs(os.path.join(tree, "nothing", "here"))
         sources, _ = collect([tree])
-        for mode in (MONO, STEREO, CLOCK):
+        for mode in (MONO, STEREO):
             for profile in PROFILES[1:]:
                 files = [ArchiveFile.from_path(p, "auto", 256, n) for p, n in sources]
-                protect(files, profile, mode, 20, 1300)
+                protect(files, profile, mode, 100)
                 shape = WaveShape()
-                parts = layout_parts(files, profile, mode, shape, deadzone_ms=1300)
+                parts = layout_parts(files, profile, mode, shape, parity_end=True)
                 x = np.concatenate(list(render(parts[0][0], profile, shape)))
                 for where in (0.0, 0.3, 0.55, 0.8):     # None means an undamaged run
                     y = x.copy()

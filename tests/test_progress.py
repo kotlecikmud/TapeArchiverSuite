@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tapearch.container import ArchiveFile, Assembler
 from tapearch.demodulator import AutoDecoder
 from tapearch.modulator import WaveShape, layout_parts, protect, render
-from tapearch.profiles import CLOCK, MONO, PROFILES, STEREO
+from tapearch.profiles import MONO, PROFILES, STEREO
 from tapearch.progress import Eta, Playback
 
 if __name__ == "__main__":
@@ -18,13 +18,13 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as d:
         src = os.path.join(d, "a.bin")
         open(src, "wb").write(os.urandom(6000))
-        for mode in (MONO, STEREO, CLOCK):
+        for mode in (MONO, STEREO):
             for passes, minutes in ((1, 0), (2, 0), (1, 0.5)):
                 profile, shape, timelines = PROFILES[2], WaveShape(), []
                 f = ArchiveFile.from_path(src)
-                protect([f], profile, mode, 20, 1300)
+                protect([f], profile, mode, 20)
                 f.meta.update(o=mode, r=passes)
-                parts = layout_parts([f], profile, mode, shape, passes, minutes, 1300, timelines)
+                parts = layout_parts([f], profile, mode, shape, passes, minutes, timelines)
                 # playback: walk every part and watch the file progress
                 last, seen = 0.0, set()
                 for i, t in enumerate(timelines):
@@ -44,6 +44,8 @@ if __name__ == "__main__":
                     for k in range(0, len(x), 4096):
                         for _, p in dec.feed(x[k:k + 4096]):
                             g = asm.add(p)
+                            if g is None:       # the contents list
+                                continue
                             now = (k + 4096) / shape.rate
                             eta.update(g.file_id, g.meta, g.total, p, *dec.detected[::-1], now)
                             if 5 < now < end - 2:

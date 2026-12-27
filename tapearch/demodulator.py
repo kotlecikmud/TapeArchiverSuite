@@ -4,8 +4,8 @@ from collections import deque
 
 import numpy as np
 
-from .container import T_DATA, PacketParser
-from .profiles import CLOCK, MONO, PROFILES, STEREO
+from .container import T_DATA, T_MAP, PacketParser
+from .profiles import CANCEL, CLOCK, MONO, PROFILES, STEREO
 
 
 class FrontEnd:
@@ -147,12 +147,26 @@ class DataChannel:
 
 
 class Decoder:
-    """Feed it (frames, channels) float blocks; it returns [(channel name, Packet)]."""
+    """Feed it (frames, channels) float blocks; it returns [(channel name, Packet)].
+
+    Noise cancelling mode reads (L - R) / 2, where noise common to both channels drops out
+    and the signal (inverted on R) adds up. L and R are also read alone, so one dead channel
+    loses nothing; a packet found more than once is reported once, as channel "±".
+    All three are low-passed first: noise above the signal causes false zero crossings.
+    """
+    SAME = 0.25         # seconds within which two reads are the same packet
 
     def __init__(self, rate, profile, mode, keep_raw=False):
         self.rate, self.profile, self.mode = rate, profile, mode
-        self.names = ["L", "R"] if mode == STEREO else ["L"]
-        count = 2 if mode in (STEREO, CLOCK) else 1
+        self.names = ["L", "R"] if mode == STEREO else ["±"] * 3 if mode == CANCEL else ["L"]
+        count = 3 if mode == CANCEL else 2 if mode in (STEREO, CLOCK) else 1
+        self.inputs = 1 if mode == MONO else 2          # channels the sound card must deliver
+        self.labels = (["L−R", "L", "R"] if mode == CANCEL else
+                       ["L", "CLK (R)"] if mode == CLOCK else ["L", "R"])[:count]
+        self.samples, self.seen, self.held = 0, {}, {}
+        width = max(1, round(0.7 * rate / (2 * profile.mark_freq)))     # of a mark half-cycle
+        self.smooth = np.ones(width) / width
+        self.past = [np.zeros(width - 1) for _ in range(count)]
         self.fronts = [FrontEnd(rate, profile) for _ in range(count)]
         if mode == CLOCK:
             # Time is measured in clock cycles, so tape speed cancels out.
@@ -170,13 +184,46 @@ class Decoder:
             self.data[0].raw = bytearray()
 
     def feed(self, block):
-        if block.shape[1] < len(self.fronts):
+        if block.shape[1] < self.inputs:
             raise ValueError("This mode needs a stereo input")
-        edges = [f.process(block[:, i].astype(float)) for i, f in enumerate(self.fronts)]
+        if self.mode == CANCEL:
+            left, right = block[:, 0].astype(float), block[:, 1].astype(float)
+            streams = [(left - right) / 2, left, right]
+            if len(left):
+                for i, x in enumerate(streams):
+                    joined = np.concatenate((self.past[i], x))
+                    streams[i] = np.convolve(joined, self.smooth, "valid")
+                    self.past[i] = joined[len(x):]
+        else:
+            streams = [block[:, i].astype(float) for i in range(len(self.fronts))]
+        edges = [f.process(x) for f, x in zip(self.fronts, streams)]
         if self.mode == CLOCK:
             edges = [self._to_clock_time(edges[0], edges[1])]
-        return [(name, p) for name, ch, e in zip(self.names, self.data, edges)
-                for p in ch.process(e)]
+        found = [(name, p) for name, ch, e in zip(self.names, self.data, edges)
+                 for p in ch.process(e)]
+        if self.mode != CANCEL:
+            return found
+        self.samples += len(block)
+        return self._once(found)
+
+    def _once(self, found, last=False):
+        """Drop repeats between the three reads. A bad copy waits for a good one."""
+        now, out = self.samples / self.rate, []
+        for name, p in found:
+            key = (p.ptype, p.file_id, p.index, p.offset)
+            if now - self.seen.get(key, -1e9) < self.SAME:
+                continue
+            if p.ok:
+                self.seen[key] = now
+                self.held.pop(key, None)
+                out.append((name, p))
+            else:
+                self.held.setdefault(key, (now, name, p))
+        for key, (since, name, p) in list(self.held.items()):
+            if last or now - since >= self.SAME:
+                del self.held[key]
+                out.append((name, p))
+        return out
 
     def _to_clock_time(self, data, clock):
         times, phases = list(self.ct[-1:]), list(self.cp[-1:])
@@ -216,15 +263,17 @@ class Decoder:
         return out
 
     def finish(self):
-        silence = np.zeros((int(self.rate * 0.05), len(self.fronts)), np.float32)
+        silence = np.zeros((int(self.rate * 0.05), self.inputs), np.float32)
         found = self.feed(silence)
-        return found + [(n, p) for n, c in zip(self.names, self.data) for p in c.parser.flush()]
+        rest = [(n, p) for n, c in zip(self.names, self.data) for p in c.parser.flush()]
+        return found + (self._once(rest, last=True) if self.mode == CANCEL else rest)
 
     def status(self):
         st = {"channels": [{"env": f.env, "gain_db": 20 * np.log10(f.gain),
                             "clipped": f.clipped, "signal": f.signal}
                            for f in self.fronts],
-              "framing_errors": sum(c.uart.errors for c in self.data)}
+              "framing_errors": sum(c.uart.errors for c in
+                                    (self.data[:1] if self.mode == CANCEL else self.data))}
         if self.mode == CLOCK:
             st["speed"] = self.clock_speed.status()
             st["skew_us"] = self.skew
@@ -280,8 +329,10 @@ class AutoDecoder:
     Same interface as Decoder. Detection starts again after a pause on the tape,
     so recordings in different formats can follow each other.
     """
+    OPPOSITE = -0.3     # channels correlating below this carry one signal with R inverted
     SETTLE = 0.3    # seconds to wait after the first good packet before deciding
     REARM = 3.0     # seconds of silence that end a recording (longer than tape dead zones)
+    LOST = 2.0      # seconds without a good packet after which the test signal may take over
 
     def __init__(self, rate):
         self.rate = rate
@@ -291,14 +342,39 @@ class AutoDecoder:
 
     def _arm(self):
         self.winner, self.candidates = None, []
-        self.settled, self.silent = 0, 0
+        self.inverted, self.tail = False, np.zeros((0, 2))
+        self.settled, self.silent, self.stale = 0, 0, 0
+        self.on_signal = False      # the latest good packet was a test signal block
         self.seen = {"L": set(), "R": set()}
 
     def _build(self):
+        if self.inverted:
+            self.candidates = [_Candidate(self.rate, p, CANCEL) for p in PROFILES]
+            return
         plain = STEREO if self.channels >= 2 else MONO
         self.candidates = [_Candidate(self.rate, p, plain) for p in PROFILES]
         if self.channels >= 2:      # clock time is speed independent: one per bit length
             self.candidates += [_Candidate(self.rate, p, CLOCK) for p in PROFILES[:3]]
+
+    def _polarity(self, block):
+        """Switch candidates when the two channels turn out to be mirror images."""
+        x = np.concatenate((self.tail, block[:, :2].astype(float)))
+        width = self.rate // 1000       # crude high-pass: mains hum must not hide the signal
+        if len(x) < 4 * width:
+            self.tail = x
+            return
+        total = np.concatenate((np.zeros((1, 2)), np.cumsum(x, axis=0)))
+        high = x[width // 2:width // 2 + len(x) - width + 1] - (total[width:] - total[:-width]) / width
+        self.tail = x[-width:]
+        left, right = high[:, 0], high[:, 1]
+        power = float(np.sqrt(left @ left * (right @ right)))
+        if power / len(left) < FrontEnd.GATE ** 2:
+            return                      # silence says nothing
+        match = float(left @ right) / power
+        inverted = match < (self.OPPOSITE / 2 if self.inverted else self.OPPOSITE)
+        if inverted != self.inverted and not any(p.ok for c in self.candidates for _, p in c.found):
+            self.inverted = inverted
+            self._build()
 
     @property
     def current(self):
@@ -315,6 +391,10 @@ class AutoDecoder:
         return self.current.fronts
 
     @property
+    def labels(self):
+        return self.current.labels
+
+    @property
     def data(self):
         return self.current.data
 
@@ -325,20 +405,43 @@ class AutoDecoder:
         if self.winner:
             found = self.winner.feed(block)
             self._label(found)
+            self._note(found, len(block))
             quiet = not any(f.signal for f in self.winner.fronts)
             self.silent = self.silent + len(block) if quiet else 0
-            if self.silent > self.REARM * self.rate:
-                last = self.winner.finish()
-                self._label(last)
-                found += last
-                self._arm()
+            # test blocks come several a second: when they stop, something else has begun
+            if self.silent > self.REARM * self.rate or (
+                    self.on_signal and self.stale > self.REARM * self.rate):
+                found += self._restart()
             return found
+        if self.channels >= 2:
+            self._polarity(block)
         for c in self.candidates:
             c.found += c.dec.feed(block)
         if any(p.ok for c in self.candidates for _, p in c.found):
             self.settled += len(block)
             if self.settled >= self.SETTLE * self.rate:
                 return self._choose()
+        return []
+
+    def _note(self, found, frames):
+        good = [p for _, p in found if p.ok]
+        if good:
+            self.on_signal, self.stale = good[-1].ptype == T_MAP, 0
+        else:
+            self.stale += frames
+
+    def _restart(self):
+        """Finish the current format and detect again; returns the packets still inside."""
+        last = self.winner.finish()
+        self._label(last)
+        self._arm()
+        self._build()       # the scope and status need a decoder right away
+        return last
+
+    def release(self):
+        """A test signal is playing: let go of a format that has stopped decoding."""
+        if self.winner and not self.on_signal and self.stale > self.LOST * self.rate:
+            return self._restart()
         return []
 
     def _choose(self):
@@ -352,13 +455,14 @@ class AutoDecoder:
             dec.profile = profile
             dec.clock_speed.nominal = self.rate / (2 * profile.space_freq)
         self.winner, self.candidates = dec, []
-        self.detected = (CLOCK if dec.mode == CLOCK else MONO, profile)
+        self._note(best.found, 0)
+        self.detected = (dec.mode if dec.mode in (CLOCK, CANCEL) else MONO, profile)
         self._label(best.found)
         return best.found
 
     def _label(self, found):
         """Stereo and mono share a decoder; disjoint chunk IDs on L and R mean stereo."""
-        if not self.detected or self.detected[0] == CLOCK:
+        if not self.detected or self.detected[0] in (CLOCK, CANCEL):
             return
         for name, p in found:
             if p.ok and p.ptype == T_DATA:

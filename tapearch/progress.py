@@ -72,16 +72,19 @@ class Eta:
 
     def reset(self):
         self.fid, self.done, self.chunk = None, -1, 0
+        self.shuffled = False
 
     def update(self, fid, meta, total, packet, profile, mode, now):
         if fid != self.fid:
             self.reset()
             self.fid = fid
         meta = meta or {}
+        self.shuffled = meta.get("x") == 2
         chunk = meta.get("k") or max(self.chunk, len(packet.payload))
         parity = meta.get("g", 0) * meta.get("p", 0)
         sequence, passes = total + parity, meta.get("r", 1)
-        if packet.ok and packet.ptype != T_META:
+        scattered = packet.ptype == T_PARITY and meta.get("x")
+        if packet.ok and packet.ptype != T_META and not scattered:
             pos = packet.index + (total if packet.ptype == T_PARITY else 0)
             # position over all passes: pick the pass that lands nearest to where we were,
             # which also copes with the two stereo tracks wrapping at different moments

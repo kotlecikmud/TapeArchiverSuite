@@ -1,5 +1,3 @@
 PySide6
 numpy
 sounddevice
-pillow
-qrcode

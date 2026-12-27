@@ -1,4 +1,5 @@
 """The archive index: what lies where on each mapped tape side."""
+from .layout import record as layout_record
 from .progress import load_timeline
 
 
@@ -17,6 +18,10 @@ def files_from_timeline(timeline):
                      start=info["start"] + a, end=info["start"] + b)
         if f.get("folder"):
             entry["folder"] = True      # an empty folder
+        if f.get("contents"):           # a one-file archive: say what is in it
+            entry["notes"] = "contains " + ", ".join(f["contents"])
+        if f.get("split"):
+            entry["split"] = f["split"]    # the rest is in other recordings
         out.append(entry)
     if out:
         out[0]["start"] = info["start"]     # the counter you typed in, not an estimate
@@ -25,10 +30,11 @@ def files_from_timeline(timeline):
 
 
 def complete_old_records(library, catalog):
-    """Recordings noted before per-file positions existed: recover them from timelines."""
+    """Recordings noted before file positions or block layouts existed: use their timelines."""
     changed = False
     wavs = {w for e in catalog.entries for w in str(e.get("wav", "")).split("; ") if w}
-    missing = [(t, u) for t in library.tapes.values() for u in t.d["usage"] if "files" not in u]
+    missing = [(t, u) for t in library.tapes.values() for u in t.d["usage"]
+               if "files" not in u or "blocks" not in u]
     if not missing:
         return
     timelines = [t for t in (load_timeline(w) for w in wavs) if t and "tape" in t]
@@ -37,7 +43,9 @@ def complete_old_records(library, catalog):
             info = timeline["tape"]
             if info["key"] == tape.key and abs(info["start"] - record["start"]) < 0.05 \
                     and abs(info["end"] - record["end"]) < 0.05:
-                record["files"] = files_from_timeline(timeline)
+                record.setdefault("files", files_from_timeline(timeline))
+                if "blocks" not in record:
+                    record.update(layout_record(timeline, info["start"]))
                 changed = True
                 break
     if changed:
@@ -49,18 +57,22 @@ def counter_text(tape, record):
     given = record.get("counter")
     start = f"{given:g}" if given is not None else \
         f"{'' if record.get('exact') else '≈'}{tape.counter_at(record['start']):.0f}"
-    return start, f"≈{tape.counter_at(record['end']):.0f}"
+    given = record.get("counter_end")
+    end = f"{given:g}" if given is not None else f"≈{tape.counter_at(record['end']):.0f}"
+    return start, end
 
 
 def folder_span(tape, records):
     """One record covering everything in a folder, to show its counter positions."""
-    def begins(r):
-        return tape.time_at(r["counter"]) if r.get("counter") is not None else r["start"]
-
-    first = min(records, key=begins)
-    return dict(first, start=begins(first), end=max(r["end"] for r in records),
-                size=sum(r.get("size", 0) for r in records),
-                files=sum(not r.get("folder") for r in records))
+    first = min(records, key=lambda r: tape.file_span(r)[0])
+    last = max(records, key=lambda r: tape.file_span(r)[1])
+    out = dict(first, start=tape.file_span(first)[0], end=tape.file_span(last)[1],
+               size=sum(r.get("size", 0) for r in records),
+               files=sum(not r.get("folder") for r in records))
+    out.pop("counter_end", None)
+    if last.get("counter_end") is not None:
+        out["counter_end"] = last["counter_end"]
+    return out
 
 
 def cassettes(library):
@@ -85,9 +97,49 @@ def surface(tape):
             rows += [(f["start"], "file", (usage, f)) for f in usage["files"]]
         else:
             rows.append((usage["start"], "recording", usage))
-    rows += [(a, "damaged", (a, b)) for a, b in tape.d["bad"]]
-    rows += [(a, "free", (a, b)) for a, b in tape.free(0)]
+    left, right = ([tuple(x) for x in tape.d["bad"][c]] for c in ("L", "R"))
+    for a, b in sorted(set(left) | set(right)):
+        which = "L+R" if (a, b) in left and (a, b) in right else "L" if (a, b) in left else "R"
+        rows.append((a, "damaged", (a, b, which)))
+    rows += [(a, "free", (a, b)) for a, b in tape.free(0)]      # good on both channels
     return sorted(rows, key=lambda row: row[0])
+
+
+def forget(library, catalog, lost):
+    """Drop the catalog entries of removed files that have now been overwritten."""
+    still = {(t.key, f["name"], f.get("sha")) for t in library.tapes.values()
+             for u in t.d["usage"] for f in u.get("files", [])}
+    gone = set(lost) - still
+    if gone:
+        catalog.entries = [e for e in catalog.entries if (
+            f"{e.get('tape')} / {e.get('side')}", e.get("name"), e.get("sha256")) not in gone]
+        catalog.save()
+
+
+def set_removed(records, removed):
+    """Free (or take back) the space of files or whole recordings; details stay."""
+    for r in records:
+        if removed:
+            r["removed"] = True
+        else:
+            r.pop("removed", None)
+
+
+def rename(catalog, tape, usage, record, name):
+    """Rename a file in the index. The data on tape keeps the old name."""
+    old = record["name"]
+    if name == old:
+        return
+    if any(f is not record and f["name"] == name for f in usage.get("files", [])):
+        raise ValueError(f"This recording already has '{name}'")
+    for f in usage.get("ids", {}).values():
+        if f["name"] == old:
+            f["name"] = name
+    for e in catalog.entries:
+        if (e.get("name"), e.get("sha256")) == (old, record.get("sha")) \
+                and f"{e.get('tape')} / {e.get('side')}" == tape.key:
+            e["name"] = name
+    record["name"] = name
 
 
 def unplaced(library, catalog):

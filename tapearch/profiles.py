@@ -1,10 +1,11 @@
 """KCS signal profiles. One 'unit' is one half-cycle of the mark tone."""
 from dataclasses import dataclass
 
-MONO, STEREO, CLOCK = "mono", "stereo", "clock"
+MONO, STEREO, CLOCK, CANCEL = "mono", "stereo", "clock", "cancel"
 MODE_NAMES = {MONO: "Mono (classic KCS)",
               STEREO: "Stereo, alternating chunks",
-              CLOCK: "Data on left + clock on right"}
+              CLOCK: "Data on left + clock on right",
+          CANCEL: "Noise cancelling (same data, right inverted)"}
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,15 @@ PROFILES = [
 DEFAULT_PROFILE = 2
 
 
-def custom_profile(space_freq):
-    """300-baud style geometry at any frequency (reads recordings of the old script)."""
-    return Profile(f"Custom {space_freq:g}/{2 * space_freq:g} Hz", float(space_freq), 4)
+MIN_BAUD, MAX_BAUD = 75, 3600
+
+
+def custom_profile(baud):
+    """Any speed: the tones follow from it, and match the presets at 300 to 2400 baud.
+
+    A 0 bit gets enough cycles to keep the space tone near 1200 to 1600 Hz (mark is twice that).
+    350 baud gives 1400 / 2800 Hz, which reads recordings of the old script.
+    """
+    cycles = max(1, round(1200 / baud)) if baud < 200 else 4 if baud <= 400 else 2 if baud <= 800 else 1
+    space = float(baud * cycles)
+    return Profile(f"Custom {baud:g} baud ({space:g}/{2 * space:g} Hz)", space, cycles)

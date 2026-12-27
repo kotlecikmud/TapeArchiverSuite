@@ -12,10 +12,17 @@ from ..modulator import WaveShape
 from ..index import cassettes, tape_summary
 from ..player import Player
 from ..progress import clock
-from ..tapemap import (MAX_MARKERS, MapReader, Tape, default_curvature, parse_time,
-                       raw_capacity, sector_at, signal_blocks,
+from ..tapemap import (CHANNELS, MAX_MARKERS, MapReader, Tape, default_curvature, parse_time,
+                       raw_capacity, sector_at, signal_blocks, errors_text,
                        write_test_signal)
-from .widgets import Countdown, PathRow, TapeBar
+from .widgets import (Countdown, MapView, PathRow, SignalMonitor, TapeBar, legend,
+                      signal_status)
+
+
+def side_capacity(duration, bad):
+    """raw_capacity of a side: mono needs both channels good, stereo uses each."""
+    tape = Tape({"duration": duration, "bad": {c: list(bad[c]) for c in CHANNELS}, "usage": []})
+    return raw_capacity(tape.space(0)[0], tape.stereo_space(0)[0])
 
 
 class SignalWorker(QThread):
@@ -36,29 +43,41 @@ class SignalWorker(QThread):
 
 class ReadWorker(QThread):
     status = Signal(str)
-    result = Signal(float, list)
-    partial = Signal(float, list)
+    result = Signal(float, object)      # seconds, {"L": damaged, "R": damaged}
+    partial = Signal(float, object)
+    monitor = Signal(dict)              # scope, levels and speed of the input
     failed = Signal(str)
 
     def __init__(self, wav=None, device=None):
         super().__init__()
         self.wav, self.device, self.stopping, self.cancelled = wav, device, False, False
-        self.map = None
+        self.map, self.last_ui = None, 0.0
+        self.map_id = None          # of the test signal that was read
+
+    def watch(self, reader):
+        now = time.monotonic()
+        if now - self.last_ui >= 0.05:
+            self.last_ui = now
+            self.monitor.emit(signal_status(reader.dec))
 
     def report(self, reader):
-        heard = len(set(reader.levels[0]) | set(reader.levels[1]))
         top = max([*reader.levels[0], *reader.levels[1], -1]) + 1
         read = reader.position() or 0
         sector = "none yet" if reader.last_index < 0 else reader.last_index
-        lost = sum(b - a for a, b in reader.snapshot()[1])
-        self.status.emit(f"Reading. Sector ID {sector}, signal time {clock(read)}. "
-                         f"{heard} readable blocks, {top - heard} lost.\n"
-                         f"Raw capacity so far: {raw_capacity(read - lost)}.")
+        counts = ", ".join(
+            f"{c}: {len(level)} readable, {len(failed - set(level))} bad CRC, "
+            f"{top - len(set(level) | {i for i in failed if i < top})} missing"
+            for c, level, failed in zip(CHANNELS, reader.levels, reader.failed))
+        _, bad = reader.snapshot()
+        self.status.emit(f"Reading. Index {sector}, signal time {clock(read)}. "
+                         f"Blocks {counts}.\n{errors_text(bad)}\n"
+                         f"Raw capacity so far: {side_capacity(read, bad)}.")
         self.partial.emit(*reader.snapshot())
 
     def run(self):
         try:
             reader = self._file() if self.wav else self._live()
+            self.map_id = reader.map_id
             if not self.cancelled:
                 self.result.emit(*reader.result())
         except Exception as e:
@@ -69,6 +88,7 @@ class ReadWorker(QThread):
         reader = MapReader(rate)
         for i, x in enumerate(blocks):
             reader.feed(x)
+            self.watch(reader)
             if i % 16 == 0:
                 self.report(reader)
             if self.stopping or reader.finished:
@@ -102,6 +122,7 @@ class ReadWorker(QThread):
                 except queue.Empty:
                     continue
                 n += 1
+                self.watch(reader)
                 if n % 10 == 0:
                     self.report(reader)
                 if overflow:
@@ -246,13 +267,19 @@ class MapTab(QWidget):
         lay.addLayout(row)
         lay.addWidget(self.status)
         lay.addWidget(self.bar)
-        self.live_bar = TapeBar()
-        self.live_bar.hide()
-        lay.addWidget(self.live_bar)
+        self.live_map = MapView()
+        self.live_bar, self.follow = self.live_map.bar, self.live_map.follow
+        self.live_map.hide()
+        lay.addWidget(self.live_map)
+        self.monitor = SignalMonitor()
+        self.monitor.setMinimumHeight(300)
+        self.monitor.hide()         # shown while reading a test signal back
+        lay.addWidget(self.monitor)
         lay.addWidget(QLabel("Mapped tapes"))
         lay.addWidget(self.tapes)
         lay.addWidget(self.map_bar)
         lay.addWidget(self.map_bar2)
+        lay.addWidget(legend())
         lay.addWidget(self.info)
         lay.addLayout(row2)
         lay.addStretch()
@@ -325,8 +352,13 @@ class MapTab(QWidget):
         try:
             self.times = self.marker_times()
             shape = WaveShape()
-            self.player.play_blocks(signal_blocks(shape), shape.rate, self.output.currentData())
+            self.player.play_blocks(signal_blocks(shape),
+                                    shape.rate, self.output.currentData())
             self.taken, self.elapsed = [], 0.0
+            self.monitor.hide()
+            self.live_bar.reset_zoom()
+            self.live_map.note.setText("Recording the test signal (the counter is not mapped yet)")
+            self.live_map.show()
             self.began = time.monotonic()
             self.ticker.start()
             self.mark.setEnabled(True)
@@ -335,9 +367,11 @@ class MapTab(QWidget):
 
     def tick(self):
         self.elapsed = max(0.0, time.monotonic() - self.began - self.player.latency)
+        self.live_bar.show_live(0, self.elapsed, {}, sorted(m["time"] for m in self.taken)
+                                or self.times)
         sector = sector_at(self.elapsed)
         sector = "leader tone" if sector is None else sector
-        self.status.setText(f"Recording. Sector ID {sector}, signal time {clock(int(self.elapsed))}.\n"
+        self.status.setText(f"Recording. Index {sector}, signal time {clock(int(self.elapsed))}.\n"
                             "Press Stop when the tape ends. Mark the counter around the middle."
                             + self.reminder(self.elapsed))
 
@@ -358,14 +392,19 @@ class MapTab(QWidget):
         if not self.label.text().strip():
             return self.error("Give the tape a label first.")
         self.stop()
+        self.live_bar.reset_zoom()
+        self.live_map.note.setText("Reading the test signal back")
         self.set_reading(True)
         self.status.setText("Waiting for the test signal…")
         self.reader = ReadWorker(wav, self.input.currentData())
         self.mark.setEnabled(not wav)
         self.reader.status.connect(self.status.setText)
         self.reader.partial.connect(self.show_live)
-        self.show_live(0.0, [])
-        self.live_bar.show()
+        self.reader.monitor.connect(self.monitor.show_status)
+        self.monitor.clear()
+        self.monitor.show()
+        self.show_live(0.0, {c: [] for c in CHANNELS})
+        self.live_map.show()
         self.reader.result.connect(self.ask_end)
         self.reader.failed.connect(self.error)
         self.reader.finished.connect(lambda: self.set_reading(False))
@@ -390,10 +429,10 @@ class MapTab(QWidget):
                    if t < duration and all(abs(t - m["time"]) > 10 for m in preset)]
         preset = sorted(preset[:MAX_MARKERS], key=lambda m: m["time"])
         dialog = MarkerDialog(self, "Test signal ended", preset, start)
-        lost = sum(b - a for a, b in bad)
-        self.status.setText(f"Read {clock(duration)} of tape, {len(bad)} damaged area(s), "
-                            f"{lost:.1f} s in total.\n"
-                            f"Raw capacity of this side: {raw_capacity(duration - lost)}.")
+        damaged = "; ".join(f"{c}: {len(bad[c])} damaged area(s), "
+                            f"{sum(b - a for a, b in bad[c]):.1f} s" for c in CHANNELS)
+        self.status.setText(f"Read {clock(duration)} of tape. {damaged}.\n{errors_text(bad)}\n"
+                            f"Raw capacity of this side: {side_capacity(duration, bad)}.")
         while dialog.exec() == QDialog.Accepted:
             try:
                 if self.finish_map(start, float(dialog.end.text().replace(",", ".")),
@@ -420,8 +459,9 @@ class MapTab(QWidget):
                 self, "Replace map", "This side already lists recordings. Replace the map and "
                 "forget them?") != QMessageBox.Yes:
             return
-        tape = self.library.add_map(label, side, start, end, k, duration, bad, markers)
-        self.live_bar.hide()
+        tape = self.library.add_map(label, side, start, end, k, duration, bad, markers,
+                                    signal=self.reader and self.reader.map_id)
+        self.live_map.hide()
         self.taken = []
         self.refresh(tape.key)
         self.changed.emit()
@@ -515,26 +555,37 @@ class MapTab(QWidget):
             return self.info.setText("No tape mapped yet.")
         lines = []
         for tape in sides:
-            total, used, free = tape.space(0)
-            bad = ", ".join(f"{tape.counter_at(a):.0f}–{tape.counter_at(b):.0f}"
-                            for a, b in tape.d["bad"][:12]) or "none"
+            for channel in CHANNELS:
+                total, used, free = tape.space(0, channel)
+                areas = tape.d["bad"][channel]
+                bad = f"{len(areas)} area(s), {sum(b - a for a, b in areas):.1f} s" \
+                    if areas else "none"
+                lines.append(f"Side {tape.d['side']} {channel}: total {clock(total)}, "
+                             f"used {clock(used)}, free {clock(free)} (before safety margins). "
+                             f"Damaged: {bad}")
+            lines.append(errors_text(tape.d["bad"], tape.d.get("crc", {})).replace("Errors", f"Side {tape.d['side']} errors"))
+            if tape.d.get("use_crc"):
+                lines.append(f"Side {tape.d['side']}: bad CRC areas are allowed for writing.")
             files = "; ".join(f"{u['name']} @ {tape.counter_at(u['start']):.0f}"
-                              for u in tape.d["usage"]) or "empty"
-            lines.append(f"Side {tape.d['side']}: total {clock(total)}, used {clock(used)}, "
-                         f"free {clock(free)} (before safety margins). Damaged counters: {bad}. "
-                         f"Recordings: {files}")
-            lines.append(f"Side {tape.d['side']} raw capacity: {raw_capacity(total)}")
+                              for u in tape.d["usage"] if tape.stretches(u)) or "empty"
+            lines.append(f"Side {tape.d['side']} recordings: {files}")
+            if tape.d.get("nc"):
+                lines.append(f"Side {tape.d['side']} is a noise cancelling map.")
+            lines.append(f"Side {tape.d['side']} raw capacity: "
+                         f"{raw_capacity(tape.space(0)[0], tape.stereo_space(0)[0])}")
             marks = "; ".join(f"{n}. {name or 'marker'} at {clock(t)} = {counter:.0f}"
-                              + (f" (curve gives {tape.counter_at(t):.0f})" if measured else "")
-                              for n, (t, counter, name, measured) in enumerate(tape.markers(), 1))
+                              for n, (t, counter, name, _) in enumerate(tape.markers(), 1))
             if marks:
                 lines.append(f"Side {tape.d['side']} markers: {marks}")
         if len(sides) > 1:
             total, used, free, _ = tape_summary(sides)
             lines.append(f"Whole tape: total {clock(total)}, used {clock(used)}, "
                          f"free {clock(free)}")
-            lines.append(f"Whole tape raw capacity: {raw_capacity(total)}")
+            stereo = sum(tape.stereo_space(0)[0] for tape in sides)
+            lines.append(f"Whole tape raw capacity: {raw_capacity(total, stereo)}")
         self.info.setText("\n".join(lines))
+        # the scrolled page does not allow for wrapped lines by itself
+        self.info.setMinimumHeight(self.info.fontMetrics().lineSpacing() * (len(lines) + 2))
 
     def modify(self, action):
         sides = self.selected()

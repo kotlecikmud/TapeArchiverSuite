@@ -22,14 +22,14 @@
   "encode.counter": "13",
   "encode.out": "E:/PycharmProjects/tape_data_encoder-decoder/output/tape.wav",
   "encode.countdown": false,
-  "encode.device": "Out 3-4 (MOTU M Series)",
+  "encode.device": "Default output",
   "encode.margin": 1.0,
   "encode.unmapped": false,
-  "encode.tape_map": "SUPERTONE_0 / B",
+  "encode.tape_map": "",
   "encode.guard": 1.0,
   "encode.auto_plan": false,
   "encode.follow": true,
-  "decode.device": "In 1-2 (MOTU M Series) (2 ch)",
+  "decode.device": "Default input",
   "decode.auto": true,
   "decode.mode": "Stereo, alternating chunks",
   "decode.profile": "KCS 2400 baud (2400/4800 Hz, good tape only)",
@@ -44,13 +44,11 @@
   "maps.counter_type": "Reel counter",
   "maps.minutes": 30.0,
   "maps.out": "E:/PycharmProjects/tape_data_encoder-decoder/output/tape_test.wav",
-  "maps.input": "In 1-2 (MOTU M Series)",
-  "maps.output": "Out 3-4 (MOTU M Series)",
+  "maps.input": "Default input",
+  "maps.output": "Default output",
   "maps.follow": true,
-  "window": "01d9d0cb0003000000000000fffffff900000bff0000068f000006010000001e00000bfe0000068e00000000020000000c00000000000000001700000bff0000068f",
+  "window": "01d9d0cb00030000000001cc00000045000005b3000003b5000001cc00000064000005b3000003b500000000000000000780000001cc00000064000005b3000003b5",
   "tab": 3,
-  "parts": [
-    "E:/PycharmProjects/tape_data_encoder-decoder/output/tape.wav"
-  ],
-  "part": "tape.wav  →  SUPERTONE_0 / B @ ≈13"
+  "parts": [],
+  "part": ""
 }

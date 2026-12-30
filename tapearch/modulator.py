@@ -4,7 +4,7 @@ import itertools
 import random
 import math
 import wave
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -105,6 +105,7 @@ class Slot:
     start: float = 0.0
     end: float = math.inf
     avoid: object = ()      # damaged stretches: a list, or {"L": [...], "R": [...]}
+    speeds: object = None   # {"L": [(from, to, slowdown 1, 2 or 4)], "R": ...}: adaptive baud
 
 
 class Tracks(list):
@@ -129,6 +130,13 @@ class _Part:
         self.zones = [[(int(a * rate), int(math.ceil(b * rate))) for a, b in z] for z in stretches]
         self.leader, self.trailer = int(shape.leader * rate), int(shape.trailer * rate)
         self.gap = 22 * profile.bit_units
+        self.slow = []
+        if slot.speeds and profile.space_freq == 1200 and profile.space_cycles == 1:
+            tracks = [slot.speeds["L"], slot.speeds["R"]]
+            if self.n == 1:
+                tracks = [tracks[0] + tracks[1]]
+            self.slow = [[(int(a * rate), int(b * rate), f) for a, b, f in t] for t in tracks]
+            self.gap *= 4           # idle long enough for the 300 baud reader to resync
         self.byte_units = 11 * profile.bit_units    # every byte takes the same time
         self.whole = set()      # (file, kind, index) of the chunks completed here
         self.between = int(0.5 * rate)              # pause between files of one recording
@@ -149,7 +157,7 @@ class _Part:
 
     def set_listing(self, blocks):
         self.listing = blocks
-        self.reserve = sum(size + self.gap for size, _ in blocks)
+        self.reserve = sum(size * (4 if self.slow else 1) + self.gap for size, _ in blocks)
         self.limit -= self.reserve
 
     def write_listing(self):
@@ -164,8 +172,8 @@ class _Part:
             for ch in tracks:
                 self.idle(ch, self.place(ch, self.length[ch], size) - self.length[ch])
                 if not self.dry:
-                    self.tracks[ch].append(halves())
-                self.length[ch] += size
+                    self.tracks[ch].append(halves(self.factor(ch, self.length[ch], size)))
+                self.length[ch] += self.span(ch, self.length[ch], size)
                 self.idle(ch, self.gap)
         return True
 
@@ -190,8 +198,29 @@ class _Part:
             self.tracks[ch].append(np.ones(units, np.uint8))
         self.length[ch] += units
 
+    def factor(self, ch, at, size):
+        """Slowdown of a packet starting at 'at': what the worst tape under it needs."""
+        if not self.slow:
+            return 1
+        here = self.offset + at
+        for f in (1, 2, 4):
+            if all(z <= f for a, b, z in self.slow[ch] if here < b and here + size * f > a):
+                return f
+        return 4
+
+    def span(self, ch, at, size):
+        return size * self.factor(ch, at, size)
+
     def place(self, ch, at, size):
         """Where a packet really starts: it waits on carrier tone until it fits."""
+        for _ in range(8 if self.slow else 0):     # moving on may change the speed
+            start = self._clear(ch, at, self.span(ch, at, size))
+            if start == at:
+                return at
+            at = start
+        return self._clear(ch, at, self.span(ch, at, size))
+
+    def _clear(self, ch, at, size):
         here = self.offset + at
         for a, b in self.zones[ch]:     # sorted
             if here < b and here + size > a:
@@ -199,15 +228,16 @@ class _Part:
         return here - self.offset
 
     def fits(self, ch, at, size):
-        return self.place(ch, at, size) + size + self.gap + self.trailer <= self.limit
+        start = self.place(ch, at, size)
+        return start + self.span(ch, start, size) + self.gap + self.trailer <= self.limit
 
     def packet(self, ch, block, fid, kind, index=0):
         size, halves = block
         self.idle(ch, self.place(ch, self.length[ch], size) - self.length[ch])
         start = self.length[ch]
         if not self.dry:
-            self.tracks[ch].append(halves())
-        self.length[ch] += size
+            self.tracks[ch].append(halves(self.factor(ch, start, size)))
+        self.length[ch] += self.span(ch, start, size)
         self.events.append([start, self.length[ch], ch, fid, kind, index])
         self.idle(ch, self.gap)
 
@@ -266,7 +296,7 @@ class _Part:
                 if self.fits(ch, at, meta[0]):
                     start = self.place(ch, at, meta[0])
                     out.append((ch, start, meta, fid))
-                    length[ch], found = start + meta[0] + self.gap, True
+                    length[ch], found = start + self.span(ch, start, meta[0]) + self.gap, True
             if not found:
                 return None
         return out
@@ -337,7 +367,8 @@ class _Part:
 
     def attempt(self, ch, at, block, fid, meta, kind, index, apart):
         """Write one packet at 'at', if the recording can still be closed after it."""
-        if not self.fits(ch, at, block[0]):
+        if (self.slow and self.span(ch, at, block[0]) > self.room(ch, at)[1]
+                or not self.fits(ch, at, block[0])):
             return False
         before = self.state()
         self.idle(ch, at - self.length[ch])
@@ -360,14 +391,14 @@ class _Part:
             at, space = self.room(ch, at)
             if at + self.gap + self.trailer >= self.limit:
                 return 0
-            if (headers and self.sent[ch] >= META_EVERY and meta[0] <= space
+            if (headers and self.sent[ch] >= META_EVERY and self.span(ch, at, meta[0]) <= space
                     and self.fits(ch, at, meta[0])):
                 self.idle(ch, at - self.length[ch])
                 self.packet(ch, meta, fid, T_META)
                 self.sent[ch], at = 0, self.length[ch]
                 continue
             block = piece(done, rest) if done else whole()
-            if block[0] <= space and self.attempt(ch, at, block, fid, meta, kind, index, apart):
+            if self.span(ch, at, block[0]) <= space and self.attempt(ch, at, block, fid, meta, kind, index, apart):
                 return rest
             # the longest piece that ends before the damage and leaves room to close
             low, high, found = MIN_PIECE, rest - 1, 0
@@ -519,7 +550,7 @@ def _union(first, second):
 
 
 def fill(files, profile, mode, shape, slots, passes=1, dry=False, repeating=False,
-         parity_end=False, scatter=False, shuffle=False, listing=True):
+         parity_end=False, scatter=False, shuffle=False, listing=True, cursor=None):
     """Write the files into the slots in order, one _Part per slot that receives something.
 
     parity_end: write parity after all the data of its entry, not after each file.
@@ -529,18 +560,25 @@ def fill(files, profile, mode, shape, slots, passes=1, dry=False, repeating=Fals
     of a slot. The pieces of one chunk may lie in two recordings.
 
     A slot too small for a header and a chunk is skipped (an error if every slot is the same).
-    Raises ValueError when the slots run out.
+    Raises ValueError when the slots run out, unless a cursor is given.
+    cursor: {"at": n, "sent": bytes} starts at item n of the writing order, that many bytes into
+    its chunk. It is updated to where writing stopped; "rest" lists the unfinished files.
+    Everything written: "at" is None. The order depends only on the files and the parity options,
+    so the rest may be written later, on another tape, at another speed or channel mode.
     """
     table = _byte_table(profile)
+    tables = {1: table}
     byte_units = 11 * profile.bit_units         # every byte takes the same time
     apart = int(HEADER_APART * 2 * profile.mark_freq)
 
-    def sound(data):
-        return np.concatenate([table[v] for v in data])
+    def sound(data, f=1):
+        if f not in tables:
+            tables[f] = _byte_table(replace(profile, space_cycles=profile.space_cycles * f))
+        return np.concatenate([tables[f][v] for v in data])
 
     def block(make, *args):
         data = make(*args)
-        return len(data) * byte_units, lambda: sound(data)
+        return len(data) * byte_units, lambda f=1: sound(data, f)
 
     def splittable(f, kind, make, i):
         """(length, the whole packet, any piece of it): blocks are only built when used."""
@@ -550,7 +588,7 @@ def fill(files, profile, mode, shape, slots, passes=1, dry=False, repeating=Fals
 
         def piece(offset, size):
             return ((size + PIECE_OVERHEAD) * byte_units,
-                    lambda: sound(f.piece_packet(kind, i, offset, size)))
+                    lambda s=1: sound(f.piece_packet(kind, i, offset, size), s))
 
         return len(f.chunk(kind, i)), whole, piece
 
@@ -630,16 +668,26 @@ def fill(files, profile, mode, shape, slots, passes=1, dry=False, repeating=Fals
     def header(fid):
         return block(files[fid].meta_packet)
 
-    for fid, preferred, kind, i, tail in writing_order():
+    order = writing_order()
+    begin, resume = (cursor["at"], cursor["sent"]) if cursor else (0, 0)
+    if cursor is not None:
+        cursor.update(at=None, sent=0, rest=set())
+    for number, (fid, preferred, kind, i, tail) in enumerate(order):
+        if number < begin:
+            continue
         f, meta = files[fid], header(fid)
         make = {T_DATA: f.data_packet, T_PARITY: f.parity_packet, None: None}[kind]
         chunk = splittable(f, kind, make, i) if make else None
-        sent = 0
+        sent = resume if number == begin else 0
         while True:
             if part is None:
                 slot = next(slots, None)
                 if slot is None:
-                    raise ValueError("Does not fit on the given tape space")
+                    if cursor is None:
+                        raise ValueError("Does not fit on the given tape space")
+                    cursor.update(at=number, sent=sent,
+                                  rest={fid} | {item[0] for item in order})
+                    return parts
                 part = _Part(profile, mode, shape, slot, dry)
                 part.mixed = shuffle
                 part.set_listing(contents)

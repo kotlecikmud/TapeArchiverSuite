@@ -120,9 +120,15 @@ class DataChannel:
         self.parser = PacketParser()
         self.speed = SpeedMeter(half)
         self.raw = None
+        self.bits, self.extra = profile.bit_units, []       # bits: of the latest good packet
+        # 300, 600 and 1200 baud share their tones, so read all three side by side:
+        # the speed may change from one packet to the next
+        if track and profile.space_freq == 1200 and profile.space_cycles in (1, 2, 4):
+            self.extra = [(Uart(b), PacketParser()) for b in (4, 8, 16) if b != profile.bit_units]
 
     def process(self, times):
         out = bytearray()
+        more = [bytearray() for _ in self.extra]
         for t in times:
             if self.last is None:
                 self.last = t
@@ -135,15 +141,35 @@ class DataChannel:
                 n = 2
             else:
                 self.uart.reset()
+                for uart, _ in self.extra:
+                    uart.reset()
                 continue
             if self.track:
                 self.half += 0.04 * (d / n - self.half)
                 self.half = min(max(self.half, 0.7 * self.nominal), 1.4 * self.nominal)
                 self.speed.periods.append(d / n)
             self.uart.feed(n, out)
+            for (uart, _), buf in zip(self.extra, more):
+                uart.feed(n, buf)
         if self.raw is not None:
             self.raw += out
-        return self.parser.feed(out)
+        found = self._tag(self.uart, self.parser.feed(out))
+        for (uart, parser), buf in zip(self.extra, more):
+            found += self._tag(uart, parser.feed(buf))
+        return found
+
+    def _tag(self, uart, packets):
+        if any(p.ok for p in packets):
+            self.bits = uart.b
+        return packets
+
+    def flush(self):
+        return self.parser.flush() + [p for _, parser in self.extra for p in parser.flush()]
+
+    @property
+    def errors(self):
+        """Framing errors at the speed now being read."""
+        return next((u.errors for u, _ in [(self.uart, None), *self.extra] if u.b == self.bits), 0)
 
 
 class Decoder:
@@ -265,14 +291,14 @@ class Decoder:
     def finish(self):
         silence = np.zeros((int(self.rate * 0.05), self.inputs), np.float32)
         found = self.feed(silence)
-        rest = [(n, p) for n, c in zip(self.names, self.data) for p in c.parser.flush()]
+        rest = [(n, p) for n, c in zip(self.names, self.data) for p in c.flush()]
         return found + (self._once(rest, last=True) if self.mode == CANCEL else rest)
 
     def status(self):
         st = {"channels": [{"env": f.env, "gain_db": 20 * np.log10(f.gain),
                             "clipped": f.clipped, "signal": f.signal}
                            for f in self.fronts],
-              "framing_errors": sum(c.uart.errors for c in
+              "framing_errors": sum(c.errors for c in
                                     (self.data[:1] if self.mode == CANCEL else self.data))}
         if self.mode == CLOCK:
             st["speed"] = self.clock_speed.status()
@@ -350,10 +376,10 @@ class AutoDecoder:
 
     def _build(self):
         if self.inverted:
-            self.candidates = [_Candidate(self.rate, p, CANCEL) for p in PROFILES]
+            self.candidates = [_Candidate(self.rate, p, CANCEL) for p in PROFILES[2:]]
             return
         plain = STEREO if self.channels >= 2 else MONO
-        self.candidates = [_Candidate(self.rate, p, plain) for p in PROFILES]
+        self.candidates = [_Candidate(self.rate, p, plain) for p in PROFILES[2:]]
         if self.channels >= 2:      # clock time is speed independent: one per bit length
             self.candidates += [_Candidate(self.rate, p, CLOCK) for p in PROFILES[:3]]
 
@@ -381,7 +407,7 @@ class AutoDecoder:
     def current(self):
         if self.winner:
             return self.winner
-        return self.candidates[min(2, len(self.candidates) - 1)].dec    # for the scope
+        return self.candidates[0].dec    # for the scope
 
     @property
     def mode(self):
@@ -427,10 +453,20 @@ class AutoDecoder:
 
     def _note(self, found, frames):
         good = [p for _, p in found if p.ok]
+        if good and self.winner and self.detected:
+            self.detected = (self.detected[0], self._speed(self.winner, self.detected[1]))
         if good:
             self.on_signal, self.stale = good[-1].ptype == T_MAP, 0
         else:
             self.stale += frames
+
+    @staticmethod
+    def _speed(dec, profile):
+        """The preset of the latest packet, where one decoder reads several speeds."""
+        for channel in dec.data:
+            if channel.extra:
+                return next(p for p in PROFILES[:3] if p.bit_units == channel.bits)
+        return profile
 
     def _restart(self):
         """Finish the current format and detect again; returns the packets still inside."""
@@ -458,7 +494,7 @@ class AutoDecoder:
             dec.clock_speed.nominal = self.rate / (2 * profile.space_freq)
         self.winner, self.candidates = dec, []
         self._note(best.found, 0)
-        self.detected = (dec.mode if dec.mode in (CLOCK, CANCEL) else MONO, profile)
+        self.detected = (dec.mode if dec.mode in (CLOCK, CANCEL) else MONO, self._speed(dec, profile))
         self._label(best.found)
         return best.found
 

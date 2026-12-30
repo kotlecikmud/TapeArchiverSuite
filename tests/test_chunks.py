@@ -23,8 +23,8 @@ if __name__ == "__main__":
         with open(path, "wb") as f:
             f.write(data)
         for mode in (MONO, STEREO, CANCEL):
-            # healthy stretches of about 1.6 s: too short for one 1024 byte chunk (9.6 s)
-            bad = [[a, a + 0.5] for a in np.arange(6.0, 400, 2.1)]
+            # healthy stretches of about 1.7 s (a file header needs one whole): too short for one 1024 byte chunk (9.6 s)
+            bad = [[a, a + 0.5] for a in np.arange(6.0, 400, 2.2)]
             files = [ArchiveFile.from_path(path, "store", 1024)]
             protect(files, PROFILE, mode, 20, 0)
             # the first recording ends part way through a chunk

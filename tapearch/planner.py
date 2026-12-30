@@ -50,7 +50,7 @@ def _slot(tape, start, end, margin, stereo, counter=None):
         return end - start - sum(b - a for a, b in intersect([[start, end]], stretches))
 
     seconds = sum(good(avoid[c]) for c in CHANNELS) / 2 if stereo else good(either)
-    return TapeSlot(start, end, avoid, tape.key, max(0.0, seconds),
+    return TapeSlot(start, end, avoid, tape.speeds(margin), tape.key, max(0.0, seconds),
                     _next_counter(tape, start) if counter is None else counter,
                     both if stereo else either)
 
@@ -106,19 +106,25 @@ class Plan:
 
 class Planner:
     def __init__(self, files, profile, mode, shape, passes=1,
-                 parity_end=False, scatter=False, shuffle=False, listing=True):
+                 parity_end=False, scatter=False, shuffle=False, listing=True, cursor=None):
         self.files = files
+        self.cursor = cursor        # where an earlier session stopped, see fill()
+        self.left = None            # after build(): where this one stopped
         self.args = dict(passes=passes, parity_end=parity_end, scatter=scatter,
                          shuffle=shuffle, listing=listing)
         self.profile, self.mode, self.shape = profile, mode, shape
 
-    def fill(self, slots, dry):
-        return fill(self.files, self.profile, self.mode, self.shape, slots, dry=dry, **self.args)
+    def fill(self, slots, dry, cursor=None):
+        return fill(self.files, self.profile, self.mode, self.shape, slots, dry=dry,
+                    cursor=cursor, **self.args)
+
+    def _start(self):
+        return dict(self.cursor) if self.cursor else None
 
     def measure(self, slots):
         """What these stretches would hold; the rest goes to an imaginary endless tape."""
         rest = Slot()
-        parts = self.fill([*slots, rest], dry=True)
+        parts = self.fill([*slots, rest], True, self._start())
         for part in parts:
             part.result()
         real = [p for p in parts if p.slot is not rest]
@@ -135,51 +141,69 @@ class Planner:
         return plan
 
     def best(self, slots, preferred=None, first=None):
-        """The layout to propose.
+        """The layout to propose. It starts on the preferred side whenever that has room.
 
         first: the stretch starting at the counter the user typed. Used alone if it is enough.
-        Otherwise a single recording on the preferred side, else the smallest single stretch
-        that holds everything, else as few recordings as possible.
+        The preferred side is filled from there on (then its earlier gaps), and only what is
+        left goes to other sides, in as few recordings as possible. An incomplete plan holds
+        everything that fits; the rest can be written later.
         """
         if first:
-            plan = self.measure([first])
-            if plan.complete:
-                return plan
             # the typed counter replaces the gap it lies in
             slots = [s for s in slots if s.key != first.key
                      or not s.start - GUARD <= first.start < s.end] + [first]
+        anchor = first.start if first else 0.0
+        home = sorted((s for s in slots if first is None and s.key == preferred
+                       or first and s.key == first.key),
+                      key=lambda s: (s is not first, s.start < anchor, s.start))
+        others = [s for s in slots if s not in home]
 
-        for slot in sorted(slots, key=lambda s: (s.key != preferred, s.good)):
+        for slot in [first] if first else sorted(home, key=lambda s: s.good):
             plan = self.measure([slot])
             if plan.complete and plan.slots:
                 return plan
+        if not home:
+            for slot in sorted(others, key=lambda s: s.good):
+                plan = self.measure([slot])
+                if plan.complete and plan.slots:
+                    return plan
 
-        def rank(slot):
-            return -slot.good, slot.key != preferred, slot.key, slot.start
-
-        orders = [sorted(slots, key=lambda s: (s.key != preferred, rank(s))),
-                  sorted(slots, key=rank)]
-        plan = min((self.measure(order) for order in orders),       # a tie keeps the first
-                   key=lambda p: (p.missing_data, p.missing_parity, p.extra_seconds,
-                                  len(p.slots)))
-        if plan.complete and len(plan.slots) > 1:
+        others.sort(key=lambda s: (-s.good, s.key, s.start))
+        plan = self.measure(home + others)
+        if plan.complete and len(plan.slots) > 1 and plan.slots[-1] not in home:
             # the last one may not need a large stretch
-            for slot in sorted(slots, key=lambda s: s.good):
+            for slot in sorted(others, key=lambda s: s.good):
                 if slot not in plan.slots:
                     trial = self.measure(plan.slots[:-1] + [slot])
                     if trial.complete and len(trial.slots) == len(plan.slots):
                         plan = trial
                         break
-            # fewer cassette swaps: record in tape order
-            trial = self.measure(sorted(plan.slots, key=lambda s: (s.key, s.start)))
-            if trial.complete and len(trial.slots) <= len(plan.slots):
+        # fewer cassette swaps: record the other sides in tape order
+        order = [s for s in plan.slots if s in home] \
+            + sorted((s for s in plan.slots if s not in home), key=lambda s: (s.key, s.start))
+        if order != plan.slots:
+            trial = self.measure(order)
+            if (trial.extra_seconds <= plan.extra_seconds and len(trial.slots) <= len(plan.slots)
+                    and trial.complete >= plan.complete):
                 plan = trial
         return plan
 
     def build(self, plan):
-        """The finished recordings of a complete plan: fill()'s parts, with audio."""
-        parts = self.fill(plan.slots, dry=False)
+        """The finished recordings: fill()'s parts, with audio. self.left: what remains."""
+        cursor = self._start() or {"at": 0, "sent": 0}
+        parts = self.fill(plan.slots, False, cursor)
+        self.left = None if cursor["at"] is None else cursor
         return [(part, part.result()) for part in parts]
+
+
+def partial_text(plan):
+    """What a partial plan leaves for later."""
+    what = (f"{plan.missing_bytes} bytes (compressed), {plan.missing_data} data chunk(s)"
+            if plan.missing_data else "parity or repeat passes only")
+    return (f"Not everything fits on the free mapped tape. Left for later: {what}; about "
+            f"{clock(plan.extra_seconds)} of healthy tape.\nThe rest is saved as a job file. "
+            "Record these parts, map another tape or side, select it and press "
+            "'Continue saved job…'.")
 
 
 def shortage_text(plan, files):

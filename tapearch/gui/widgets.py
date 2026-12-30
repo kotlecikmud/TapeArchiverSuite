@@ -3,7 +3,7 @@ from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPolygonF
 from shiboken6 import isValid
 from PySide6.QtWidgets import (QDoubleSpinBox, QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
-                               QPushButton, QToolTip, QVBoxLayout, QWidget)
+                               QPushButton, QScrollArea, QToolTip, QVBoxLayout, QWidget)
 
 from ..container import T_DATA, T_META, T_PARITY
 from ..layout import KINDS, lanes, unpack
@@ -156,9 +156,17 @@ class ChunkMap(QWidget):
         self.parity, self.phave = parity, phave
         self.recovered = recovered
         self.total, self.have, self.bad, self.latest = total, have, bad, latest
-        cols = max(1, self.width() // self.CELL)
-        self.setMinimumHeight(max(64, -(-(total + parity) // cols) * self.CELL))
+        self.fit()
         self.update()
+
+    def fit(self):
+        """Tall enough for every cell at the present width."""
+        cols = max(1, self.width() // self.CELL)
+        self.setMinimumHeight(max(64, -(-(self.total + self.parity) // cols) * self.CELL))
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.fit()
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -185,6 +193,57 @@ class ChunkMap(QWidget):
         elif 0 <= i < self.total:
             state = "rebuilt from parity" if i in self.recovered else "OK" if i in self.have else "CRC error" if i in self.bad else "missing"
             QToolTip.showText(e.globalPosition().toPoint(), f"chunk ID {i}: {state}", self)
+
+
+class ChunkMapPanel(QWidget):
+    """The whole chunk map, in place or moved out into a window of its own.
+
+    It is one widget that changes parent, so it keeps updating wherever it is.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.map = ChunkMap()
+        self.button = QPushButton("Detach chunk map")
+        self.button.clicked.connect(self.toggle)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Chunk map"), 1)
+        row.addWidget(self.button)
+        self.lay = QVBoxLayout(self)
+        self.lay.setContentsMargins(0, 0, 0, 0)
+        self.lay.addLayout(row)
+        self.lay.addWidget(self.map)
+
+        self.dialog = QDialog(self)         # not modal: the main window stays usable
+        self.dialog.setWindowTitle("Chunk map")
+        self.dialog.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
+        self.dialog.resize(700, 450)
+        self.scroll = QScrollArea()         # only for maps larger than the window
+        self.scroll.setWidgetResizable(True)
+        QVBoxLayout(self.dialog).addWidget(self.scroll)
+        self.dialog.finished.connect(lambda _: self.attach())     # close button or Esc
+
+    @property
+    def detached(self):
+        return self.scroll.widget() is self.map
+
+    def toggle(self):
+        if self.detached:
+            self.dialog.close()
+        else:
+            self.detach()
+
+    def detach(self):
+        self.lay.removeWidget(self.map)
+        self.scroll.setWidget(self.map)
+        self.button.setText("Attach chunk map")
+        self.dialog.show()
+
+    def attach(self):
+        if self.detached:
+            self.lay.addWidget(self.scroll.takeWidget())
+            self.map.show()
+            self.button.setText("Detach chunk map")
 
 
 class FileMap(QWidget):

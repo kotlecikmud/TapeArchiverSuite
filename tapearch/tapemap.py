@@ -16,7 +16,8 @@ from datetime import datetime
 
 import numpy as np
 
-from . import settings
+from . import acms, settings
+from .version import VERSION
 from .container import T_MAP, build_packet
 from .demodulator import Decoder
 from .layout import unpack
@@ -63,6 +64,8 @@ def signal_blocks(shape=None, count=0):
     yield audio(np.ones(int(LEAD * 2 * PROFILE.mark_freq), np.uint8))
     for i in range(count or 0xFFFF):        # 0xFFFF blocks last over six hours
         payload = bytes((i * 37 + j * 91) & 255 for j in range(PAYLOAD))
+        stamp = f"TA {VERSION};".encode()
+        payload = (stamp + payload[len(stamp):])[:PAYLOAD]     # length must not change
         packet = build_packet(T_MAP, map_id, i, count, payload)
         yield audio(np.concatenate([table[v] for v in packet] + [idle]))
 
@@ -156,6 +159,7 @@ class MapReader:
         self.levels = [{}, {}]
         self.failed = [set(), set()]    # indexes heard with a bad CRC
         self.map_id, self.count = None, 0
+        self.ignore = set()             # older signals still on the tape
         self.samples, self.last_block, self.last_index = 0, 0, -1
 
     def feed(self, x):
@@ -168,7 +172,8 @@ class MapReader:
 
     def _take(self, found):
         for name, p in found:
-            if p.ok and p.ptype == T_MAP and self.map_id in (None, p.file_id):
+            if p.ok and p.ptype == T_MAP and p.file_id not in self.ignore \
+                    and self.map_id in (None, p.file_id):
                 self.map_id, self.count = p.file_id, p.total
                 ch = CHANNELS.index(name)
                 self.levels[ch][p.index] = self.dec.fronts[ch].env
@@ -198,7 +203,21 @@ class MapReader:
         heard = set(self.levels[0]) | set(self.levels[1])
         if not heard:
             raise ValueError("No test signal was found")
-        return self._map(max(heard) + 1)
+        duration, bad = self._map(max(heard) + 1)
+        bad.observed = self.observed(max(heard) + 1)
+        return duration, bad
+
+    def observed(self, blocks):
+        """This reading as one ACMS pass."""
+        out = {"signal": self.map_id, "blocks": blocks,
+               "when": datetime.now().strftime("%Y-%m-%d %H:%M")}
+        for name, level in zip(CHANNELS, self.levels):
+            typical = float(np.median(list(level.values()))) if level else 0
+            out.setdefault("level", {})[name] = round(typical, 5)
+            out[name] = [round(float(level[i]) / typical, 2)
+                         if i in level and level[i] >= self.WEAK * typical else 0
+                         for i in range(blocks)]
+        return out
 
     def snapshot(self):
         """(seconds read, {"L": damaged, "R": damaged}) while the signal is still playing."""
@@ -528,6 +547,10 @@ class Tape:
         trial.set_markers(self.d.get("markers", []))    # raises and leaves this map as it was
         self.d.update(trial.d)
 
+    def signal_offset(self, signal):
+        """Where on the side this mapping signal begins, in seconds."""
+        return next((at for s, at in self.d.get("segments", []) if s == signal), 0.0)
+
     def damage(self, channel=None, both=False):
         """One channel's damage; else where either (default) or both channels are damaged."""
         bad = self.d["bad"]
@@ -539,6 +562,22 @@ class Tape:
         if both:
             return intersect(merge(bad["L"]), merge(bad["R"]))
         return merge(bad["L"] + bad["R"])
+
+    def speeds(self, margin):
+        """Where packets must be slower than 1200 baud, if this side writes adaptively."""
+        if not self.d.get("adaptive") or "acms" not in self.d:
+            return None
+        out = {c: [] for c in CHANNELS}
+        found = {p["index"]: p for p in acms.profiles(self.d["acms"]["passes"])}
+        size = acms.PER_INDEX * BLOCK_S
+        for i in range(int(max(0, self.d["duration"] - LEAD) / size) + 1):
+            baud = found.get(i, {}).get("baud")     # not measured: slowest
+            slow = 1200 // (baud or 300)
+            if slow > 1:
+                a = LEAD + i * size
+                for c in CHANNELS:
+                    out[c].append((max(0, a - margin) if i else 0, a + size + margin, slow))
+        return out
 
     def widen(self, stretches, margin):
         limit = self.d["duration"]
@@ -627,7 +666,8 @@ class TapeLibrary:
 
     def signal_sides(self, signal):
         """The sides mapped with this test signal, latest map first."""
-        return sorted((t for t in self.tapes.values() if t.d.get("signal") == signal),
+        return sorted((t for t in self.tapes.values() if t.d.get("signal") == signal
+                       or any(s == signal for s, _ in t.d.get("segments", []))),
                       key=lambda t: t.d.get("mapped", ""), reverse=True)
 
     def add_map(self, label, side, start, end, k, duration, bad, markers=(), cancel=False,
@@ -644,7 +684,84 @@ class TapeLibrary:
             tape.d["nc"] = True
         if signal is not None:
             tape.d["signal"] = signal
+        if getattr(bad, "observed", None):
+            tape.d["acms"] = {"version": 1, "passes": [bad.observed]}
         self.tapes[tape.key] = tape
+        self.save()
+        return tape
+
+    @staticmethod
+    def _add_damage(d, bad, new_crc):
+        """Merge new damage into a map; nothing already marked is cleared."""
+        old_crc = d.get("crc", {})
+        for c in CHANNELS:
+            missing = merge(subtract(d["bad"][c], old_crc.get(c, []))
+                            + subtract(bad[c], new_crc.get(c, [])))
+            weak = subtract(old_crc.get(c, []) + new_crc.get(c, []), missing)
+            clip = lambda areas: [[a, min(b, d["duration"])] for a, b in areas if a < d["duration"]]
+            d["bad"][c] = clip(merge(missing + weak))
+            d.setdefault("crc", {})[c] = clip(weak)
+
+    def range_times(self, key, first, last, guard=5.0):
+        """(from, to) in seconds of a counter range that a mapping signal may be written on."""
+        tape = self.tapes[key]
+        a, b = tape.time_at(first), tape.time_at(last)
+        if b - a < 15:
+            raise ValueError("The range must be at least 15 seconds of tape, start before end")
+        for x, y, name in tape.occupied():
+            if x < b + guard and a - guard < y:
+                raise ValueError(f"The range touches '{name}' (counter {tape.counter_at(x):.0f} "
+                                 f"to {tape.counter_at(y):.0f}), which the signal would erase")
+        return a, b
+
+    def remap(self, key, first, last, bad):
+        """Merge a signal read from counter 'first' into an existing map.
+
+        Returns the removed entries that it wrote over, like add_usage.
+        """
+        a, b = self.range_times(key, first, last)
+        tape = self.tapes[key]
+        d, seen = tape.d, bad.observed
+        segments = d.get("segments", [])
+        if seen["signal"] == d.get("signal") or any(
+                s == seen["signal"] and abs(at - a) > 1 for s, at in segments):
+            raise ValueError("This is an earlier mapping signal, not the one for this range. "
+                             "Record the signal first, then read it from the start of the range.")
+
+        def moved(areas):
+            return {c: [[a + x, min(b, a + y)] for x, y in areas.get(c, []) if a + x < b]
+                    for c in CHANNELS}
+
+        lost = tape.overwrite(a, b)
+        # stretches a rebuild never heard are measured now, so their block is lifted
+        heard = subtract([[a, b]], subtract([[a, b]], d.get("unverified", [])))
+        for c in CHANNELS:
+            d["bad"][c] = subtract(d["bad"][c], heard)
+        d["unverified"] = subtract(d.get("unverified", []), [[a, b]])
+        self._add_damage(d, moved(bad), moved(getattr(bad, "crc", {})))
+        shift = round(a / BLOCK_S)          # block 0 of this signal, counted from the side's start
+        count = max(0, min(seen["blocks"], int((b - a - LEAD) / BLOCK_S)))
+        part = dict(seen, blocks=shift + count,
+                    **{c: [None] * shift + seen[c][:count] for c in CHANNELS})
+        d.setdefault("acms", {"version": 1, "passes": []})["passes"].append(part)
+        d["segments"] = [s for s in segments if s[0] != seen["signal"]] + [[seen["signal"], a]]
+        self.save()
+        return lost
+
+    def add_pass(self, key, start, bad):
+        """Another reading of a mapped side. Damage only accumulates: one good read never
+        clears it. The counter calibration of the first map is kept."""
+        tape = self.tapes[key]
+        d = tape.d
+        if d["usage"]:
+            raise ValueError("This side lists recordings, which a mapping signal would erase "
+                             "or be hidden by. Forget them first.")
+        if abs(start - d["start"]) > 0.5 or "acms" not in d:
+            raise ValueError("A further pass needs the same start counter and a map that has "
+                             "quality data.")
+        self._add_damage(d, bad, getattr(bad, "crc", {}))
+        d["acms"]["passes"].append(bad.observed)
+        d["signal"] = bad.observed["signal"]
         self.save()
         return tape
 

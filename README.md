@@ -82,15 +82,55 @@ Maps and used space are kept in `tapes.json`.
 Map and write on the same deck. Counter readings are coarse, so keep a margin of a few seconds, and
 reset or note the counter at the same physical spot every time. One mapped recording is one WAV on one side.
 
-## Files that do not fit on one side
-With *Plan across free space* ticked (default), **Generate WAV** proposes a layout when the files do not fit at the
-start counter: one recording per free stretch, on any mapped side, preferring as few recordings as possible.
-Leave the counter empty to let the planner choose the place. Nothing is written before you accept.
-Each recording is its own WAV (`name_part1of3.wav`, ...) with its own leader and file headers.
-If the free space is not enough, you are told how many bytes and chunks do not fit and how many more minutes
-of healthy tape are needed; no WAV is generated.
+## Quality over several passes (ACMS)
+Map a side again with the same label and start counter and choose **Yes** to add a pass. Every pass is kept.
+The side is scored in indices of about 2.8 s: Q = 0.5 mean + 0.3 worst + 0.2 read %, per channel.
+Damage found in any pass stays avoided. Rereading the same recording adds less confidence than recording
+the signal anew. Tick **Adaptive speed** under *Write to tape* (speed set to 1200 baud) to write each packet at
+1200, 600 or 300 baud according to the indices under it. The reader follows the changes by itself.
+The free space and capacity shown assume 1200 baud, so less fits on poor tape. A side that lists recordings takes no new pass.
 
-To restore, play all parts in any order (don't press *Clean* or close the program in between).
+## Quality heatmap
+Under each side's tape bar, L and R are coloured by quality (green 100 %, amber 75 %, red 50 % or less, grey not
+measured). A red line under a row marks tape the writer avoids. Hover for quality, blocks read, level,
+fluctuation, playback level and confidence.
+
+## Version on tape
+Every file header (key `v`) and test signal block names the program version that generated it. Recordings and
+signals made before 1.5 carry none. A rebuilt map keeps a file's version as `app` in `tapes.json`.
+
+## Rebuilding a deleted map
+Enter the old label, side and start counter, press **Rebuild map from tape…**, and play the whole side without
+pausing. Test signal gives damage and quality; recordings are listed again with their files. Stretches where
+nothing was heard are blocked until you remap them. At the end, enter the counter reading where the last sound
+ended. Not recovered: custom speeds, CLK track mode, counter markers.
+
+## Remapping a free range
+Select a side, press **Remap free range…** and give the two counters. The signal stops by itself at the end of the
+range; stop the deck there, rewind to the first counter and read back. The result is merged into the side:
+recordings, markers and damage already marked are kept, and the range gets quality data. A range within 5 s of
+a recording is refused.
+
+## Files that do not fit on one side
+The recording starts on the selected side, at the start counter. With *Plan across free space* ticked (default), what
+does not fit there goes to the other free stretches of that side, then to other mapped sides, in as few recordings as
+possible. Leave the counter empty to let the planner choose the place on the selected side.
+Each recording is its own WAV (`name_part1of3.wav`, ...) with its own leader and file headers.
+Nothing is written before you accept the layout.
+
+### Not enough mapped tape
+You can still write what fits (a chunk may be cut in the middle). The rest is saved next to the WAV as
+`name.tapejob`, which holds the compressed chunks, so the original files are no longer needed. Record the parts and
+answer *Yes* to "Was it recorded?". Then map another tape or side, select it, set the start counter and press
+**Continue saved job…**. Repeat until the job is complete; the job file is then deleted and the later WAVs are named
+`name_cont2...`. Tape length does not limit the size of a job (the 64 MB limit per file still applies). A
+continuation keeps the chunk size, parity and passes; speed and channel mode may differ. With automatic planning off,
+only the stretch at your counter is used and everything else waits in the job file.
+
+To restore, play all parts in any order. What has been read of unfinished files is saved every few seconds
+(`reading_progress.zip` next to `tapes.json`), so you can close the program and carry on later; *Clean* discards it.
+While something is missing, **Read from tape** shows a banner with the tape, side and counter to set next. It needs the
+tape maps with the recordings confirmed; on another computer it only says that data is missing.
 Error correction rebuilds damaged chunks, not a whole missing part.
 
 ## Stopping the deck
@@ -100,6 +140,8 @@ stays on screen with a countdown and turns red for the last 10 s. *Gap kept to e
 default) is your reaction time; raise it if your counter is coarse. The program cannot stop the deck for you.
 
 ## The map while writing and reading
+While writing, the chunk map is shown in full. **Detach chunk map** moves it into its own window, which can be moved,
+resized or maximised and keeps updating; close it or press **Attach chunk map** to put it back.
 Every map bar shows the left channel above the right: carrier tone (leader, gaps, waiting out damage, trailer),
 headers, data and parity have their own colours. Scroll to zoom, drag to move, double click to open a large view.
 With *Follow head when zoomed* the view stays on the cursor; dragging switches it off.
@@ -167,7 +209,7 @@ ignore the list.
 
 ## Long recordings and settings
 *Max minutes per WAV* splits the output into `name_part1of3.wav`, ... Record them in order and decode
-them in any order: don't press *Clean* or close the program between parts.
+them in any order.
 All settings are kept in `config.json` next to `main.py`.
 
 ## Waveform

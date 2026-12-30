@@ -8,19 +8,20 @@ from PySide6.QtCore import QThread, QTimer, Signal
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
                                QInputDialog,
                                QLabel, QLineEdit, QListWidget, QMessageBox, QProgressBar,
-                               QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget)
+                               QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
 from ..container import COMPRESSIONS, T_DATA, T_PARITY, ArchiveFile, collect
 from ..index import files_from_timeline
+from .. import jobfile
 from ..layout import lanes, record, unpack
-from ..planner import (GUARD, Planner, chosen_slot, free_slots, plan_text, shortage_text,
+from ..planner import (GUARD, Planner, chosen_slot, free_slots, partial_text, plan_text, shortage_text,
                        stop_limit, stop_text)
 from ..player import Player
 from ..tapemap import capacity_bytes
 from ..progress import KINDS, Playback, clock, load_timeline, save_timeline
 from ..modulator import WaveShape, auto_edges, chunk_choices, duration, layout_parts, protect, write_wav
 from ..profiles import CANCEL, STEREO
-from .widgets import (KIND_COLORS, ChunkMap, Countdown, MapView, PathRow, TapeBar, chosen_profile, baud_box, tones_text,
+from .widgets import (KIND_COLORS, ChunkMapPanel, Countdown, MapView, PathRow, TapeBar, chosen_profile, baud_box, tones_text,
                       mode_box, profile_box)
 
 
@@ -43,8 +44,10 @@ class EncodeWorker(QThread):
 
     def run(self):
         try:
-            if self.job:
+            if self.job and self.job.planner:
                 self.write(self.job)
+            elif self.job:
+                self.layout_on_tape(self.job, [self.job.files])
             else:
                 self.prepare()
         except Exception as e:
@@ -78,8 +81,9 @@ class EncodeWorker(QThread):
                 f.meta["x"] = 2 if shuffle else 1
         job = Job(sources=sources, skipped=skipped, out=out, profile=profile,
                   mode=mode, shape=shape, tape=tape, chosen=chosen, planner=None, plan=None,
-                  max_minutes=max_minutes, passes=passes,
-                  parity_end=parity_end, scatter=scatter, shuffle=shuffle, listing=listing)
+                  max_minutes=max_minutes, passes=passes, percent=percent,
+                  parity_end=parity_end, scatter=scatter, shuffle=shuffle, listing=listing,
+                  saved=None, saved_path=None)
         choices = chunk_choices(files, profile, mode, shape, passes, percent)
 
         if not chosen:
@@ -97,7 +101,11 @@ class EncodeWorker(QThread):
             job.files = min(choices, key=length)
             protect(job.files, profile, mode, percent)
             return self.write(job)
+        self.layout_on_tape(job, choices)
 
+    def layout_on_tape(self, job, choices):
+        """Plan on the mapped tapes; job.saved: the rest of an earlier, partly written job."""
+        profile, mode, shape, chosen = job.profile, job.mode, job.shape, job.chosen
         tapes, margin, guard = chosen["tapes"], chosen["margin"], chosen["guard"]
         stereo = mode == STEREO
         first = None
@@ -106,28 +114,31 @@ class EncodeWorker(QThread):
         slots = free_slots(tapes, margin, stereo, guard) if chosen["auto"] else None
         best = None
         for files in choices:
-            planner = Planner(files, profile, mode, shape, passes, parity_end, scatter, shuffle, listing)
+            planner = Planner(files, profile, mode, shape, job.passes, job.parity_end,
+                              job.scatter, job.shuffle, job.listing,
+                              job.saved and job.saved["cursor"])
             plan = planner.best(slots, chosen["key"], first) if chosen["auto"] \
                 else planner.measure([first])
-            rank = (plan.missing_data, plan.missing_parity, plan.extra_seconds,
+            rank = (not plan.complete, plan.extra_seconds,
                     len(plan.slots), sum(plan.seconds))
             if best is None or rank < best[0]:
                 best = rank, files, planner, plan
         _, job.files, job.planner, job.plan = best
         files = job.files
-        protect(files, profile, mode, percent)        # now with the real parity
-        if not job.plan.complete:
-            message = shortage_text(job.plan, files)
-            if not chosen["auto"]:
-                message += " Or turn on automatic planning to use other free space."
-            return self.done.emit(None, message)
-        if first and job.plan.slots == [first]:
+        if not job.saved:
+            protect(files, profile, mode, job.percent)      # now with the real parity
+        if not job.plan.slots:
+            return self.done.emit(None, shortage_text(job.plan, files))
+        if job.plan.complete and first and job.plan.slots == [first]:
             return self.write(job)          # what was asked for: no question needed
         count = len(job.plan.slots)
         head = ("The files do not fit at the chosen place. Proposed layout" if first else
                 "Proposed layout")
+        rest = "" if job.plan.complete else "\n\n" + partial_text(job.plan)
+        if rest and not chosen["auto"]:
+            rest += " Automatic planning, now off, would also use other free space."
         self.proposal.emit(job, f"{head}: {count} recording(s), each with its own WAV.\n\n"
-                                f"{plan_text(job.plan, tapes)}")
+                                f"{plan_text(job.plan, tapes)}{rest}")
 
     def write(self, job):
         files, profile, mode, shape = job.files, job.profile, job.mode, job.shape
@@ -147,6 +158,10 @@ class EncodeWorker(QThread):
         count = len(tracks_list)
         base, ext = os.path.splitext(job.out)
         ext = ext or ".wav"
+        left = job.planner.left if job.plan else None
+        session = job.saved["session"] + 1 if job.saved else 1
+        if session > 1:
+            base += f"_cont{session}"       # never over an earlier session's WAVs
         names = [f"{base}{ext}"] if count == 1 else \
             [f"{base}_part{i + 1}of{count}{ext}" for i in range(count)]
         if set(map(os.path.abspath, names)) & {p for p, _ in job.sources}:
@@ -164,9 +179,16 @@ class EncodeWorker(QThread):
                                                       list(timeline["files"].values())[:3]),
                                     "mode": mode, "baud": round(profile.baud)}
                 where.append(f"{slot.key} @ {slot.counter:g}")
+        rest = left["rest"] if left else set()
         for fid in range(len(files)):
             holding = [n for n, t in enumerate(timelines) if str(fid) in t["files"]]
-            if len(holding) > 1:
+            if holding and (job.saved or fid in rest):
+                places = ", ".join(where[n] for n in holding)
+                text = f"split over sessions: here {places}" \
+                    + (", rest not yet written" if fid in rest else "")
+                for n in holding:
+                    timelines[n]["files"][str(fid)]["split"] = text
+            elif len(holding) > 1:
                 places = ", ".join(where[n] if where else os.path.basename(names[n])
                                    for n in holding)
                 for number, n in enumerate(holding, 1):
@@ -186,6 +208,8 @@ class EncodeWorker(QThread):
             if f.meta.get("d"):
                 continue
             holding = [n for n, part in enumerate(inside) if f.meta["n"] in part]
+            if not holding:
+                continue                    # written in another session
             tape = dict(job.tape)
             if job.plan:
                 slot = job.plan.slots[holding[0]]
@@ -194,6 +218,8 @@ class EncodeWorker(QThread):
                             counter=f"{slot.counter:g}")
                 if len(holding) > 1:
                     tape["notes"] = "split: " + ", ".join(where[n] for n in holding)
+                if fid in rest or job.saved:
+                    tape["notes"] = timelines[holding[0]]["files"][str(fid)]["split"]
             if f.contents:
                 tape["notes"] = "; ".join(filter(None, [
                     tape.get("notes"), "contains " + ", ".join(f.contents)]))
@@ -214,11 +240,26 @@ class EncodeWorker(QThread):
                    + "/".join(map(str, sorted({f.meta["k"] for f in files}))) + " B")
         if job.skipped:
             summary += f". Skipped {job.skipped} symbolic link(s)"
+        saved_note = ""
+        if left:        # only now: the WAVs holding everything before the cursor exist
+            path = job.saved_path or jobfile.free_path(job.out)
+            placed = (job.saved["placed"] if job.saved else []) + [
+                [t["tape"]["key"], t["tape"]["start"], t["tape"]["end"], name]
+                for t, name in zip(timelines, names)]
+            jobfile.save(path, files, dict(out=job.out, cursor=left, session=session,
+                                           placed=placed, passes=job.passes,
+                                           parity_end=job.parity_end, scatter=job.scatter,
+                                           shuffle=job.shuffle, listing=job.listing))
+            saved_note = f" The rest is saved in {path}."
+        elif job.saved_path:
+            os.remove(job.saved_path)
+            saved_note = " This completes the saved job."
         self.progress.emit(100)
         self.parts.emit(names)
         text = f"{summary}. {count} WAV file(s), tape time {total / 60:.1f} min."
-        if job.plan and count > 1:
+        if job.plan and (count > 1 or left or job.saved):
             text += " Record every part, and restore them all in one session."
+        text += saved_note
         self.done.emit(entries, text)
 
 
@@ -293,6 +334,10 @@ class EncodeTab(QWidget):
         self.rate.addItems(["48000", "44100", "96000"])
         self.level, self.spike = _spin(0.8, 0.05, 1.0), _spin(0.35, 0.0, 0.8)
         self.decay, self.leader = _spin(0.25, 0.02, 2.0), _spin(4, 0.5, 30, 0.5)
+        self.adaptive = QCheckBox("Adaptive speed from the tape's quality map")
+        self.adaptive.setToolTip("Writes 1200, 600 or 300 baud packet by packet. Needs Speed set "
+                                 "to 1200 baud and a map with quality data")
+        self.adaptive.toggled.connect(self.set_adaptive)
         self.auto_wave = QCheckBox("Tune edge spike to the speed automatically")
         self.auto_wave.setChecked(True)
         self.wave_note = QLabel()
@@ -311,7 +356,7 @@ class EncodeTab(QWidget):
         counter_row.addWidget(self.next_free)
         form = QFormLayout()
         for label, widget in [
-                ("Channel mode", self.mode), ("Speed", self.profile),
+                ("Channel mode", self.mode), ("Speed", self.profile), ("", self.adaptive),
                 ("Custom speed", self.baud),
                 ("", self.tones), ("Compression", self.compression),
                 ("", self.solid),
@@ -341,8 +386,12 @@ class EncodeTab(QWidget):
         play.clicked.connect(self.request_play)
         stop.clicked.connect(self.stop)
         stop.clicked.connect(lambda: setattr(self, "play_after", False))
+        self.resume = QPushButton("Continue saved job…")
+        self.resume.setToolTip("Write the rest of files that did not fit, starting on the "
+                               "selected tape side")
+        self.resume.clicked.connect(self.continue_job)
         actions = QHBoxLayout()
-        for b in (self.go, play, stop):
+        for b in (self.go, self.resume, play, stop):
             actions.addWidget(b)
         self.device = QComboBox()
         actions.addWidget(self.device, 1)
@@ -362,18 +411,15 @@ class EncodeTab(QWidget):
         self.now = QLabel("Not playing")
         self.now.setWordWrap(True)
         self.part_bar, self.file_bar = QProgressBar(), QProgressBar()
-        self.chunk_map = ChunkMap()
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(self.chunk_map)
-        scroll.setFixedHeight(90)
+        self.chunk_panel = ChunkMapPanel()      # the tab itself scrolls, so no inner box
+        self.chunk_map = self.chunk_panel.map
         inner = QVBoxLayout(box)
         self.stop_note = QLabel()
         self.stop_note.setWordWrap(True)
         self.stop_note.hide()
         self.write_map = MapView()
         self.follow = self.write_map.follow
-        for w in (self.stop_note, self.write_map, self.now, self.part_bar, self.file_bar, scroll):
+        for w in (self.stop_note, self.write_map, self.now, self.part_bar, self.file_bar, self.chunk_panel):
             inner.addWidget(w)
         lay.addWidget(box)
         self.ticker = QTimer(self)
@@ -512,9 +558,20 @@ class EncodeTab(QWidget):
             self.part.clear()
             self.show_space()
 
+    def set_adaptive(self, on):
+        tape = self.selected_tape()
+        if tape:
+            tape.d["adaptive"] = on
+            self.library.save()
+            self.show_space()
+
     def show_space(self):
         self.lock_mode()
         tape = self.selected_tape()
+        self.adaptive.blockSignals(True)
+        self.adaptive.setEnabled(bool(tape and "acms" in tape.d))
+        self.adaptive.setChecked(bool(tape and tape.d.get("adaptive")))
+        self.adaptive.blockSignals(False)
         found = bool(tape and any(tape.d.get("crc", {}).values()))
         self.use_crc.blockSignals(True)
         self.use_crc.setEnabled(found)
@@ -565,30 +622,14 @@ class EncodeTab(QWidget):
         paths = [self.files.item(i).text() for i in range(self.files.count())]
         if not paths or not self.out.text():
             return QMessageBox.warning(self, "Encode", "Add files or folders and choose an output WAV.")
-        shape = WaveShape(int(self.rate.currentText()), self.level.value(), *self.edges(),
-                          self.leader.value())
+        shape = self.wave_shape()
         tape = {"tape": self.tape.text(), "side": self.side.text(), "counter": self.counter.text()}
         mode = self.mode.currentData()
-        chosen, mapped = None, self.selected_tape()
+        chosen = None
         if not self.unmapped.isChecked():
-            if not mapped:
-                return QMessageBox.warning(self, "Encode", "Map the tape first (Tape maps tab).")
-            if mapped.d.get("nc") and mode != CANCEL:
-                return QMessageBox.warning(
-                    self, "Encode", "This side has a noise cancelling map, which is too optimistic "
-                    "for other modes. Choose noise cancelling mode or map the side again.")
-            auto = self.auto_plan.isChecked()
-            try:        # with automatic planning the counter may be left empty
-                counter = None if auto and not self.counter.text().strip() else self.counter_value()
-                if counter is not None:
-                    mapped.time_at(counter)
-            except ValueError as e:
-                return QMessageBox.warning(self, "Start counter", str(e))
-            usable = {key: t for key, t in self.library.tapes.items()
-                      if mode == CANCEL or not t.d.get("nc")}
-            chosen = {"tapes": copy.deepcopy(usable), "key": mapped.key,
-                      "counter": counter, "margin": self.margin.value(),
-                      "guard": self.guard.value(), "auto": auto}
+            chosen = self.tape_choice(mode)
+            if not chosen:
+                return
         self.stop()
         self.worker = EncodeWorker(paths, self.out.text(),
                                    chosen_profile(self.profile, self.baud.value()), mode, shape,
@@ -599,12 +640,81 @@ class EncodeTab(QWidget):
                                    self.shuffle.isChecked(), self.listing.isChecked())
         self.run_worker("Compressing and generating…")
 
+    def wave_shape(self):
+        return WaveShape(int(self.rate.currentText()), self.level.value(), *self.edges(),
+                         self.leader.value())
+
+    def tape_choice(self, mode):
+        """Where to write on the mapped tapes; None after telling the user what is wrong."""
+        mapped = self.selected_tape()
+        if not mapped:
+            return QMessageBox.warning(self, "Encode", "Map the tape first (Tape maps tab).") and None
+        if mapped.d.get("nc") and mode != CANCEL:
+            QMessageBox.warning(
+                self, "Encode", "This side has a noise cancelling map, which is too optimistic "
+                "for other modes. Choose noise cancelling mode or map the side again.")
+            return None
+        auto = self.auto_plan.isChecked()
+        try:        # with automatic planning the counter may be left empty
+            counter = None if auto and not self.counter.text().strip() else self.counter_value()
+            if counter is not None:
+                mapped.time_at(counter)
+        except ValueError as e:
+            QMessageBox.warning(self, "Start counter", str(e))
+            return None
+        usable = {key: t for key, t in self.library.tapes.items()
+                  if mode == CANCEL or not t.d.get("nc")}
+        return {"tapes": copy.deepcopy(usable), "key": mapped.key, "counter": counter,
+                "margin": self.margin.value(), "guard": self.guard.value(), "auto": auto}
+
+    def unrecorded(self, placed):
+        """Parts of earlier sessions whose tape space is not marked as used."""
+        out = []
+        for key, start, end, wav in placed:
+            tape = self.library.tapes.get(key)
+            if not tape or not any(abs(u["start"] - start) < 0.05 and abs(u["end"] - end) < 0.05
+                                   for u in tape.d["usage"]):
+                out.append(f"{os.path.basename(wav)} ({key})")
+        return out
+
+    def continue_job(self):
+        path = QFileDialog.getOpenFileName(self, "Saved job", os.path.dirname(self.out.text()),
+                                           f"Tape jobs (*{jobfile.SUFFIX})")[0]
+        if not path:
+            return
+        try:
+            files, saved = jobfile.load(path)
+        except (OSError, ValueError) as e:
+            return QMessageBox.critical(self, "Saved job", str(e))
+        missing = self.unrecorded(saved["placed"])
+        if missing and QMessageBox.question(
+                self, "Earlier parts not recorded",
+                "These parts are not marked as recorded:\n" + "\n".join(missing)
+                + "\n\nTheir data is NOT in the rest of the job, and their tape space counts as "
+                "free, so the next part may be planned over them. Record them first.\n\n"
+                "Continue anyway?") != QMessageBox.Yes:
+            return
+        mode = self.mode.currentData()
+        chosen = self.tape_choice(mode)
+        if not chosen:
+            return
+        self.stop()
+        job = Job(files=files, saved=saved, saved_path=path, sources=[], skipped=0,
+                  out=saved["out"], profile=chosen_profile(self.profile, self.baud.value()),
+                  mode=mode, shape=self.wave_shape(), chosen=chosen, planner=None, plan=None,
+                  tape={"tape": "", "side": "", "counter": ""}, max_minutes=0,
+                  **{k: saved[k] for k in ("passes", "parity_end", "scatter", "shuffle",
+                                           "listing")})
+        self.worker = EncodeWorker(job=job)
+        self.run_worker("Planning the rest of the job…")
+
     def run_worker(self, message):
         self.worker.parts.connect(self.set_parts)
         self.worker.progress.connect(self.progress.setValue)
         self.worker.done.connect(self.finished)
         self.worker.proposal.connect(self.propose)
         self.go.setEnabled(False)
+        self.resume.setEnabled(False)
         self.status.setText(message)
         self.worker.start()
 
@@ -612,6 +722,7 @@ class EncodeTab(QWidget):
         if QMessageBox.question(self, "Proposed tape layout",
                                 text + "\n\nGenerate these WAV files?") != QMessageBox.Yes:
             self.go.setEnabled(True)
+            self.resume.setEnabled(True)
             self.play_after = False
             return self.status.setText("Nothing was generated.")
         self.worker.wait()
@@ -631,6 +742,7 @@ class EncodeTab(QWidget):
 
     def finished(self, entries, message):
         self.go.setEnabled(True)
+        self.resume.setEnabled(True)
         self.status.setText(message)
         if entries is None:
             title = "Not enough tape space" if message.startswith("Not enough") else "Encoding failed"

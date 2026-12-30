@@ -6,6 +6,7 @@ import json
 import lzma
 import os
 import struct
+import threading
 import zlib
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -14,6 +15,8 @@ from . import fec
 
 MAGIC = b"\xA5\x5A"
 HEAD = struct.Struct(">2sBBIHHH")   # magic, version, type, file id, index, total, length
+from .version import VERSION
+
 T_META, T_DATA, T_PARITY, T_MAP, T_PIECE, T_LIST = 1, 2, 3, 4, 5, 6
 LIST_BLOCK = 300    # bytes of contents list per packet, before compression
 # A chunk that does not fit where the tape has room is cut into pieces. Each piece packet starts
@@ -177,7 +180,7 @@ class ArchiveFile:
         if len(chunks) > MAX_CHUNKS:
             raise ValueError("Too many chunks, use a larger chunk size")
         meta = {"n": name, "s": len(raw), "m": int(mtime), "h": hashlib.sha256(raw).hexdigest(),
-                "c": method, "z": len(packed), "k": chunk_size, **extra}
+                "c": method, "z": len(packed), "k": chunk_size, "v": VERSION, **extra}
         return cls(path, _file_id(meta), meta, chunks)
 
     def resized(self, chunk_size):
@@ -386,9 +389,16 @@ class Assembler:
         self.out_dir = out_dir
         self.files = {}
         self.listed = {}        # file id -> (set, row of the contents list)
+        self.lock = threading.RLock()   # held while a packet goes in
+        self.changes = 0                # packets taken in: is there something new to save?
 
     def add(self, p):
         """The file the packet belongs to; None for a piece of the contents list."""
+        with self.lock:
+            self.changes += 1
+            return self._add(p)
+
+    def _add(self, p):
         if p.ptype == T_LIST:
             if p.ok:
                 for row in read_list(p.payload)[1]:

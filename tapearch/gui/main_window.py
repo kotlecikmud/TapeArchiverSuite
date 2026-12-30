@@ -1,9 +1,10 @@
 import os
 
 from PySide6.QtCore import QByteArray, QTimer
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QLineEdit, QSpinBox,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QLineEdit, QSpinBox,
                                QMainWindow, QScrollArea, QTabWidget)
 
+from ..version import VERSION
 from .. import settings
 from ..catalog import Catalog
 from ..index import forget
@@ -60,7 +61,7 @@ SAVED = {
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Tape Archiver")
+        self.setWindowTitle(f"Tape Archiver {VERSION}")
         self.resize(1000, 850)
         self.catalog = Catalog()
         self.library = TapeLibrary()
@@ -73,6 +74,8 @@ class MainWindow(QMainWindow):
         self.archive = ArchiveTab(self.catalog, self.library)
         self.maps.changed.connect(self.archive.refresh)
         self.encode.used.connect(self.archive.refresh)
+        self.maps.overwritten.connect(
+            lambda lost: forget(self.library, self.catalog, lost))
         self.encode.overwritten.connect(
             lambda lost: forget(self.library, self.catalog, lost))
         self.archive.changed.connect(self.maps.refresh)
@@ -160,4 +163,6 @@ class MainWindow(QMainWindow):
         for worker in (self.decode.worker, self.encode.worker):
             if worker:
                 worker.wait(10000)
+        QApplication.processEvents()        # packets still queued from the reader
+        self.decode.save_progress()
         super().closeEvent(event)

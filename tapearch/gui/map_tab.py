@@ -7,12 +7,16 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QDoubleSpin
                                QMessageBox, QProgressBar, QPushButton, QVBoxLayout, QWidget,
                                QFileDialog)
 
+from .. import acms
+from ..rebuild import restore
+from .rebuild_ui import choose_source
+from .heatmap import Heatmap
 from ..demodulator import read_wav
 from ..modulator import WaveShape
 from ..index import cassettes, tape_summary
 from ..player import Player
 from ..progress import clock
-from ..tapemap import (CHANNELS, MAX_MARKERS, MapReader, Tape, default_curvature, parse_time,
+from ..tapemap import (BLOCK_S, LEAD, CHANNELS, MAX_MARKERS, MapReader, Tape, default_curvature, parse_time,
                        raw_capacity, sector_at, signal_blocks, errors_text,
                        write_test_signal)
 from .widgets import (Countdown, MapView, PathRow, SignalMonitor, TapeBar, legend,
@@ -53,6 +57,7 @@ class ReadWorker(QThread):
         self.wav, self.device, self.stopping, self.cancelled = wav, device, False, False
         self.map, self.last_ui = None, 0.0
         self.map_id = None          # of the test signal that was read
+        self.ignore = set()
 
     def watch(self, reader):
         now = time.monotonic()
@@ -86,6 +91,7 @@ class ReadWorker(QThread):
     def _file(self):
         rate, _, blocks = read_wav(self.wav, 16384)
         reader = MapReader(rate)
+        reader.ignore = self.ignore
         for i, x in enumerate(blocks):
             reader.feed(x)
             self.watch(reader)
@@ -112,6 +118,7 @@ class ReadWorker(QThread):
                 overflow.append(1)
 
         reader = self.map = MapReader(rate)
+        reader.ignore = self.ignore
         n = 0
         with sd.InputStream(samplerate=rate, device=self.device, dtype="float32",
                             channels=min(2, info["max_input_channels"]), blocksize=4096, latency="high",
@@ -186,6 +193,7 @@ class MarkerDialog(QDialog):
 
 class MapTab(QWidget):
     changed = Signal()
+    overwritten = Signal(object)        # removed entries that a remapped range wrote over
 
     def __init__(self, library):
         super().__init__()
@@ -193,6 +201,8 @@ class MapTab(QWidget):
         self.signal_worker = self.reader = None
         self.prepare_audio = lambda: None       # set by the main window
         self.taken = []                 # markers noted while the tape was running
+        self.remap = None               # (side key, from counter, to counter)
+        self.rebuilder = None
         self.times, self.elapsed = [], 0.0
 
         self.label, self.side, self.start = QLineEdit(), QLineEdit("A"), QLineEdit("0")
@@ -260,6 +270,12 @@ class MapTab(QWidget):
         row2 = QHBoxLayout()
         row2.addWidget(edit)
         row2.addWidget(convert)
+        self.range_button = QPushButton("Remap free range…")
+        self.range_button.clicked.connect(self.choose_range)
+        row2.addWidget(self.range_button)
+        self.rebuild_button = QPushButton("Rebuild map from tape…")
+        self.rebuild_button.clicked.connect(self.rebuild)
+        row2.addWidget(self.rebuild_button)
         row2.addWidget(delete)
         row2.addWidget(wipe)
 
@@ -278,8 +294,11 @@ class MapTab(QWidget):
         lay.addWidget(self.monitor)
         lay.addWidget(QLabel("Mapped tapes"))
         lay.addWidget(self.tapes)
+        self.heat, self.heat2 = Heatmap(), Heatmap()
         lay.addWidget(self.map_bar)
+        lay.addWidget(self.heat)
         lay.addWidget(self.map_bar2)
+        lay.addWidget(self.heat2)
         lay.addWidget(legend())
         lay.addWidget(self.info)
         lay.addLayout(row2)
@@ -336,6 +355,82 @@ class MapTab(QWidget):
         else:
             self.taken.remove(mark)
 
+    def rebuild(self):
+        if self.rebuilder and self.rebuilder.isRunning():
+            self.rebuilder.stopping = True
+            return
+        label, side = self.label.text().strip(), self.side.text().strip()
+        if not label or not side:
+            return self.error("Enter the label and side the lost map had.")
+        if f"{label} / {side}" in self.library.tapes:
+            return self.error("That side still has a map. Rebuilding is for a deleted one.")
+        try:
+            start = self._start_value()
+        except ValueError as e:
+            return self.error(str(e))
+        worker = choose_source(self, self.input.currentData())
+        if not worker:
+            return
+        self.rebuilder = worker
+        worker.status.connect(self.status.setText)
+        worker.failed.connect(self.error)
+        worker.done.connect(lambda found: self.rebuilt(label, side, start, found))
+        worker.finished.connect(lambda: self.rebuild_button.setText("Rebuild map from tape…"))
+        self.rebuild_button.setText("Finish rebuild")
+        worker.start()
+
+    def rebuilt(self, label, side, start, found):
+        names = "\n".join(r["name"] for r in found["recordings"]) or "none"
+        self.status.setText(f"Heard {clock(found['duration'])} of tape, "
+                            f"{len(found['recordings'])} recording(s).")
+        dialog = MarkerDialog(self, f"Rebuilt. Recordings:\n{names}"[:300], [], start)
+        while dialog.exec() == QDialog.Accepted:
+            try:
+                end = float(dialog.end.text().strip().replace(",", "."))
+                if end <= start:
+                    raise ValueError("The end counter must be greater than the start counter")
+                k = 0 if self.counter_type.currentIndex() == 1 else \
+                    default_curvature(found["duration"])
+                tape = restore(self.library, label, side, start, end, k, found, dialog.markers())
+                self.refresh(tape.key)
+                return self.changed.emit()
+            except ValueError as e:
+                self.error(str(e))
+
+    def choose_range(self):
+        if self.remap:
+            return self.end_remap("Range remap cancelled.")
+        sides = self.selected()
+        if len(sides) != 1:
+            return self.status.setText("Select one side in the list to remap a range of it.")
+        tape = sides[0]
+        d = tape.d
+        free = tape.next_free(0, guard=5.0)
+        values = [d["start"] if free is None else tape.counter_at(free), d["end"]]
+        for i, word in enumerate(("From", "To")):
+            values[i], ok = QInputDialog.getDouble(
+                self, "Remap free range", f"{word} counter on {tape.key}:",
+                round(values[i] + 0.5 * (i == 0)), d["start"], d["end"], 1)
+            if not ok:
+                return
+        try:
+            self.library.range_times(tape.key, *values)
+        except ValueError as e:
+            return self.error(str(e))
+        self.remap = (tape.key, *values)
+        self.label.setText(d["label"])
+        self.side.setText(d["side"])
+        self.start.setText(f"{values[0]:g}")
+        self.range_button.setText("Cancel range remap")
+        self.status.setText(f"Remapping {tape.key}, counter {values[0]:g} to {values[1]:g}. "
+                            f"Wind to {values[0]:g} and press Record to tape. STOP the deck when "
+                            f"the signal ends, then rewind to {values[0]:g} and read back.")
+
+    def end_remap(self, message):
+        self.remap = None
+        self.range_button.setText("Remap free range…")
+        self.status.setText(message)
+
     def make_signal(self):
         self.generate.setEnabled(False)
         self.status.setText("Generating test signal…")
@@ -353,8 +448,12 @@ class MapTab(QWidget):
         try:
             self.times = self.marker_times()
             shape = WaveShape()
+            count = 0                   # endless
+            if self.remap:              # ends by itself at the end of the range
+                a, b = self.library.range_times(*self.remap)
+                count = int((b - a - LEAD) / BLOCK_S)
             self.prepare_audio()
-            self.player.play_blocks(signal_blocks(shape),
+            self.player.play_blocks(signal_blocks(shape, count),
                                     shape.rate, self.output.currentData())
             self.taken, self.elapsed = [], 0.0
             self.monitor.hide()
@@ -399,6 +498,9 @@ class MapTab(QWidget):
         self.set_reading(True)
         self.status.setText("Waiting for the test signal…")
         self.reader = ReadWorker(wav, self.input.currentData())
+        if self.remap:
+            d = self.library.tapes[self.remap[0]].d
+            self.reader.ignore = {d.get("signal")}
         self.mark.setEnabled(not wav)
         self.reader.status.connect(self.status.setText)
         self.reader.partial.connect(self.show_live)
@@ -424,6 +526,17 @@ class MapTab(QWidget):
             self.status.setText(self.status.text() + self.reminder(read))
 
     def ask_end(self, duration, bad):
+        if self.remap:
+            try:
+                key = self.remap[0]
+                lost = self.library.remap(*self.remap, bad)
+            except (KeyError, ValueError) as e:
+                return self.error(str(e))
+            self.end_remap(f"Range merged into {key}. Recordings and counter markers are kept.")
+            self.live_map.hide()
+            self.overwritten.emit(lost)
+            self.refresh(key)
+            return self.changed.emit()
         start = self._start_value()
         self.show_live(duration, bad)
         preset = [m for m in self.taken if m["time"] < duration]
@@ -461,6 +574,15 @@ class MapTab(QWidget):
             return False
         label, side = self.label.text().strip(), self.side.text().strip()
         old = self.library.tapes.get(f"{label} / {side}")
+        if old and "acms" in old.d and not old.d["usage"] and QMessageBox.question(
+                self, "Another pass", "This side is already mapped. Add this reading as another "
+                "pass? (No replaces the map and its history.)") == QMessageBox.Yes:
+            tape = self.library.add_pass(old.key, start, bad)     # end and markers are kept
+            self.live_map.hide()
+            self.taken = []
+            self.refresh(tape.key)
+            self.changed.emit()
+            return
         if old and old.d["usage"] and QMessageBox.question(
                 self, "Replace map", "This side already lists recordings. Replace the map and "
                 "forget them?") != QMessageBox.Yes:
@@ -557,6 +679,8 @@ class MapTab(QWidget):
         self.map_bar.show_tape(sides[0] if sides else None)
         self.map_bar2.show_tape(sides[1] if len(sides) > 1 else None)
         self.map_bar2.setVisible(len(sides) > 1)
+        self.heat.show_tape(sides[0] if sides else None)
+        self.heat2.show_tape(sides[1] if len(sides) > 1 else None)
         if not sides:
             return self.info.setText("No tape mapped yet.")
         lines = []
@@ -575,6 +699,9 @@ class MapTab(QWidget):
             files = "; ".join(f"{u['name']} @ {tape.counter_at(u['start']):.0f}"
                               for u in tape.d["usage"] if tape.stretches(u)) or "empty"
             lines.append(f"Side {tape.d['side']} recordings: {files}")
+            if "acms" in tape.d:
+                lines.append(f"Side {tape.d['side']} quality: "
+                             f"{acms.summary(tape.d['acms']['passes'])}")
             if tape.d.get("nc"):
                 lines.append(f"Side {tape.d['side']} is a noise cancelling map.")
             lines.append(f"Side {tape.d['side']} raw capacity: "

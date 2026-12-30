@@ -15,6 +15,7 @@ from ..container import (PACKET_OVERHEAD, PIECE, T_DATA, T_LIST, T_MAP, T_META, 
                          Assembler, extract_legacy, read_list)
 from ..demodulator import AutoDecoder, Decoder, read_wav
 from ..layout import Locator, lanes, unpack
+from .. import nextpart, readstate
 from ..progress import Eta, clock
 from ..tapemap import PROFILE as SIGNAL_PROFILE, signal_position
 from ..profiles import MODE_NAMES, MONO, STEREO
@@ -292,7 +293,7 @@ class DecodeTab(QWidget):
         clean = QPushButton("Clean")
         clean.setToolTip("Forget collected chunks and clear the log. Files on disk are kept.")
         self.open.clicked.connect(self.open_wav)
-        clean.clicked.connect(self.clean)
+        clean.clicked.connect(self.ask_clean)
         self.clean_button = clean
         actions = QHBoxLayout()
         for b in (self.open, clean):
@@ -341,9 +342,15 @@ class DecodeTab(QWidget):
         split.addWidget(header_box)
         split.addWidget(self.log)
 
+        self.next_note = QLabel()
+        self.next_note.setWordWrap(True)
+        self.next_note.setStyleSheet("font-weight: bold; font-size: 15px; padding: 6px; "
+                                     "border-radius: 4px; background: #ffe0a3; color: black;")
+        self.next_note.hide()
         lay = QVBoxLayout(self)
         lay.addLayout(form)
         lay.addLayout(actions)
+        lay.addWidget(self.next_note)
         lay.addWidget(self.monitor, 2)
         self.read_map = MapView()
         self.follow = self.read_map.follow
@@ -353,6 +360,71 @@ class DecodeTab(QWidget):
         self.analyzer.toggled.connect(self.show_analyzer)
         self.load_devices()
         self.enable_format()
+        self.state_path = os.path.join(os.path.dirname(os.path.abspath(library.path)),
+                                       "reading_progress.zip")
+        self.saved_changes, self.heard_at, self.last_key = 0, -1e9, None
+        self.restore_progress()
+        self.keeper = QTimer(self)
+        self.keeper.setInterval(2000)
+        self.keeper.timeout.connect(self.save_progress)
+        self.keeper.timeout.connect(self.show_next)
+        self.keeper.start()
+
+    def restore_progress(self):
+        try:
+            self.assembler = readstate.load(self.state_path, "")
+        except ValueError as e:     # keep it for inspection, never overwrite it
+            os.replace(self.state_path, self.state_path + ".damaged")
+            return self.log.appendPlainText(f"ERROR: {e}")
+        if not self.assembler:
+            return
+        for key, row in list(self.assembler.listed.values()):
+            number, fid, name, _, chunks, parity, folder = row
+            self.chunks.describe(fid, name, chunks, (key, number), bool(folder), parity)
+        for fid, f in self.assembler.files.items():
+            meta = f.meta or {}
+            order = tuple(meta["set"][:2]) if "set" in meta else None
+            entry = self.chunks.files.get(fid)
+            self.chunks.describe(fid, meta.get("n"), None,
+                                 None if entry and entry["order"][0] == 0 else order,
+                                 bool(meta.get("d")), meta.get("g", 0) * meta.get("p", 0))
+            self.chunks.receive(fid, f.total, set(f.chunks), set(f.bad), set(f.recovered), None,
+                                "✔ saved" if f.saved_to else "", set(f.parity), set(f.parity_bad))
+            if f.saved_to:
+                self.done_ids.add(fid)
+        self.chunks.refresh()
+        self.show_total()
+        self.log.appendPlainText("Carrying on from saved reading progress. 'Clean' discards it.")
+        self.show_next()
+
+    def save_progress(self):
+        asm = self.assembler
+        if not asm or asm.changes == self.saved_changes:
+            return
+        try:
+            changes = asm.changes
+            readstate.save(self.state_path, asm)
+            self.saved_changes = changes
+        except OSError as e:
+            self.log.appendPlainText(f"ERROR: reading progress not saved: {e}")
+
+    def show_next(self):
+        """Which tape, side and counter to set for what is still missing."""
+        text = ""
+        if self.assembler:
+            fresh = time.monotonic() - self.heard_at < 10
+            with self.assembler.lock:
+                text = nextpart.text(self.assembler, self.library,
+                                     self.locator.where if fresh else None, self.last_key)
+        self.next_note.setText(text)
+        self.next_note.setVisible(bool(text))
+
+    def ask_clean(self):
+        if readstate.unfinished(self.assembler) and QMessageBox.question(
+                self, "Clean", "Discard the chunks read so far of unfinished files?") \
+                != QMessageBox.Yes:
+            return
+        self.clean()
 
     def show_analyzer(self, on):
         """Hide the graphs; the input level and lock lines stay."""
@@ -480,6 +552,9 @@ class DecodeTab(QWidget):
             self.halt()
             self.worker = None
         self.assembler, self.current, self.done_ids = None, None, set()
+        readstate.forget(self.state_path)
+        self.saved_changes, self.last_key = 0, None
+        self.next_note.hide()
         self.header.setText("Waiting for a file header…")
         self.found_format.clear()
         self.chunk_label.clear()
@@ -575,7 +650,7 @@ class DecodeTab(QWidget):
                 f"Test signal index {index}, {clock(int(seconds))} into it. No mapped side is "
                 "linked to this signal; map the side again to link it.")
         tape = sides[0]
-        seconds = min(seconds, tape.d["duration"])
+        seconds = min(seconds + tape.signal_offset(signal), tape.d["duration"])
         if bar.source != ("tape", tape.key) or bar.tape is not tape:
             bar.show_tape(tape)
         bar.set_overlay([], [])
@@ -671,6 +746,7 @@ class DecodeTab(QWidget):
     def on_packet(self, channel, p, snap):
         fid, total, meta, have, bad, saved, error, recovered, now, profile, mode, parity, parity_bad = snap
         self.current = fid
+        self.heard_at = time.monotonic()
         self.eta.update(fid, meta, total, p, profile, mode, now)
         self.note_packet(channel, p, meta, fid, now, profile)
         self.show_eta(now)
@@ -699,6 +775,8 @@ class DecodeTab(QWidget):
                             "✔ saved" if saved else "✖ failed" if error else "",
                             parity, parity_bad, p.index if p.ptype == T_PARITY else None)
         self.seed_from_index()
+        if self.locator.where:
+            self.last_key = self.locator.where[0]
         self.chunks.refresh()
         self.show_total()
         self.chunk_label.setText(f"This file: chunks {len(have)}/{total}, parity {len(parity)}/"
